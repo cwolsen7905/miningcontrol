@@ -80,9 +80,29 @@ metadata:
     # nginx with a cluster address. Internet traffic keeps its real client IP.
     nginx.ingress.kubernetes.io/whitelist-source-range: 10.50.0.0/16,10.42.0.0/16
 spec:
-  # nginx, not haproxy: LAN DNS sends *.dev.ubixsys.com to kube-001:443, which is
-  # nginx. HAProxy is the internet entrance, and this app has no business there.
+  # The LAN DNS server (10.50.50.20) sends *.dev.ubixsys.com to kube-001:443: nginx.
   ingressClassName: nginx
+  rules:
+    - host: miningcontrol.dev.ubixsys.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: {service: {name: miningcontrol, port: {number: 8080}}}
+  tls: [{hosts: [miningcontrol.dev.ubixsys.com], secretName: tls-wildcard-ubixsys-dev}]
+---
+# The gateway's DNS (10.50.255.254) answers with the public address, so LAN
+# browsers can arrive through HAProxy too. HAProxy sees real client IPs (LAN
+# traffic shows as 10.50.x), so only the LAN gets in; the internet gets 403.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: miningcontrol-hap
+  namespace: miningcontrol-dev
+  annotations:
+    haproxy.org/allow-list: 10.50.0.0/16
+spec:
+  ingressClassName: haproxy
   rules:
     - host: miningcontrol.dev.ubixsys.com
       http:
