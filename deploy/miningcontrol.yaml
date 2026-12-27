@@ -1,0 +1,87 @@
+# Apply with: kubectl apply -f deploy/   (create the Secrets first: README)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: miningcontrol-dev
+  annotations:
+    field.cattle.io/description: >-
+      Mining Control: watches and controls the Bitaxe miners on the LAN.
+      miningcontrol.dev.ubixsys.com. It can change clock and voltage on real
+      hardware, so it needs the Secret miningcontrol. Single replica: one
+      writer on a ReadWriteOnce volume, do not scale it up.
+  labels:
+    app.kubernetes.io/name: miningcontrol
+    app.kubernetes.io/instance: miningcontrol-dev
+    cert-manager-tls: tls-dev # Replikate syncs *.dev.ubixsys.com in
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: data, namespace: miningcontrol-dev}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources: {requests: {storage: 1Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: miningcontrol
+  namespace: miningcontrol-dev
+  labels: {app.kubernetes.io/name: miningcontrol}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app.kubernetes.io/name: miningcontrol}}
+  template:
+    metadata: {labels: {app.kubernetes.io/name: miningcontrol}}
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node.brainchurts.com/tier, operator: NotIn, values: [light]}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      imagePullSecrets: [{name: regcred}]
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: miningcontrol
+          image: gitlab.brainchurts.com:5050/mrolsen/miningcontrol:latest
+          imagePullPolicy: Always
+          # ADMIN_PASSWORD (required) and ALERT_WEBHOOK_URL (optional)
+          envFrom: [{secretRef: {name: miningcontrol}}]
+          env:
+            - {name: MINERS, value: "Bitaxe 801=10.50.6.177"}
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe: {httpGet: {path: /healthz, port: http}}
+          livenessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 20}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts: [{name: data, mountPath: /data}]
+      volumes: [{name: data, persistentVolumeClaim: {claimName: data}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: miningcontrol, namespace: miningcontrol-dev}
+spec:
+  selector: {app.kubernetes.io/name: miningcontrol}
+  ports: [{name: http, port: 8080, targetPort: http}]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: {name: miningcontrol, namespace: miningcontrol-dev}
+spec:
+  # nginx, not haproxy: LAN DNS sends *.dev.ubixsys.com to kube-001:443, which is
+  # nginx. HAProxy is the internet entrance, and this app has no business there.
+  ingressClassName: nginx
+  rules:
+    - host: miningcontrol.dev.ubixsys.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: {service: {name: miningcontrol, port: {number: 8080}}}
+  tls: [{hosts: [miningcontrol.dev.ubixsys.com], secretName: tls-wildcard-ubixsys-dev}]
