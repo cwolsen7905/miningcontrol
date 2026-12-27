@@ -42,6 +42,7 @@ spec:
               - matchExpressions:
                   - {key: node.brainchurts.com/tier, operator: NotIn, values: [light]}
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 40 # time to put a miner back after a settings test
       enableServiceLinks: false
       imagePullSecrets: [{name: regcred}]
       securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
@@ -49,7 +50,7 @@ spec:
         - name: miningcontrol
           image: gitlab.brainchurts.com:5050/mrolsen/miningcontrol:latest
           imagePullPolicy: Always
-          # ADMIN_PASSWORD (required) and ALERT_WEBHOOK_URL (optional)
+          # ADMIN_PASSWORD (creates the first admin) and BACKUP_TOKEN
           envFrom: [{secretRef: {name: miningcontrol}}]
           env:
             - {name: MINERS, value: "Bitaxe 801=10.50.6.177"}
@@ -111,3 +112,61 @@ spec:
             pathType: Prefix
             backend: {service: {name: miningcontrol, port: {number: 8080}}}
   tls: [{hosts: [miningcontrol.dev.ubixsys.com], secretName: tls-wildcard-ubixsys-dev}]
+---
+# Nightly backup to the NAS, in its own pod so a stalled NAS can't stop the app.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: backups, namespace: miningcontrol-dev}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: nfs-client
+  resources: {requests: {storage: 2Gi}}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: backup, namespace: miningcontrol-dev}
+spec:
+  schedule: "15 3 * * *"
+  timeZone: America/New_York
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 600
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          imagePullSecrets: [{name: regcred}]
+          affinity:
+            nodeAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                nodeSelectorTerms:
+                  - matchExpressions:
+                      - {key: node.brainchurts.com/tier, operator: NotIn, values: [light]}
+          securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
+          containers:
+            - name: backup
+              image: gitlab.brainchurts.com:5050/mrolsen/miningcontrol:latest
+              command: [sh, -ec]
+              args:
+                - |
+                  f=/backups/miningcontrol-$(date +%F).json
+                  wget -q -T 60 -O "$f.tmp" --header "Authorization: Bearer $BACKUP_TOKEN" http://miningcontrol:8080/api/backup
+                  tail -c 3 "$f.tmp" | grep -q '}' # a cut-off download has no closing brace
+                  mv "$f.tmp" "$f"
+                  # keep the newest 30
+                  ls -1 /backups/miningcontrol-*.json | sort -r | tail -n +31 | xargs -r rm --
+                  ls -l "$f"
+              env:
+                - name: BACKUP_TOKEN
+                  valueFrom: {secretKeyRef: {name: miningcontrol, key: BACKUP_TOKEN}}
+              resources:
+                requests: {cpu: 10m, memory: 16Mi}
+                limits: {cpu: 200m, memory: 64Mi}
+              securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+              volumeMounts: [{name: backups, mountPath: /backups}]
+          volumes: [{name: backups, persistentVolumeClaim: {claimName: backups}}]

@@ -1,13 +1,10 @@
 package main
 
 import (
-	"crypto/sha256"
-	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"fmt"
 	"maps"
-	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -18,7 +15,7 @@ import (
 //go:embed web/index.html
 var web embed.FS
 
-func (a *App) handler(pass string) http.Handler {
+func (a *App) handler(backupToken string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		b, _ := web.ReadFile("web/index.html")
@@ -26,49 +23,43 @@ func (a *App) handler(pass string) http.Handler {
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src data:; frame-ancestors 'none'")
 		w.Write(b)
 	})
-	mux.HandleFunc("GET /api/state", a.getState)
-	mux.HandleFunc("GET /api/history", a.getHistory)
-	mux.HandleFunc("POST /api/miners", a.addMiner)
-	mux.HandleFunc("DELETE /api/miners/{id}", a.removeMiner)
-	mux.HandleFunc("POST /api/miners/{id}/action", a.doAction)
-	mux.HandleFunc("PUT /api/settings", a.putSettings)
+	mux.HandleFunc("POST /api/login", a.login)
+	for route, x := range map[string]struct {
+		role string // "" is anyone signed in
+		h    http.HandlerFunc
+	}{
+		"GET /api/me":                       {"", a.me},
+		"POST /api/logout":                  {"", a.logout},
+		"POST /api/password":                {"", a.changePassword},
+		"GET /api/state":                    {"viewer", a.getState},
+		"GET /api/history":                  {"viewer", a.getHistory},
+		"POST /api/miners/{id}/action":      {"operator", a.doAction},
+		"POST /api/miners/{id}/tune-test":   {"operator", a.startTune},
+		"DELETE /api/miners/{id}/tune-test": {"operator", a.stopTune},
+		"POST /api/miners":                  {"admin", a.addMiner},
+		"DELETE /api/miners/{id}":           {"admin", a.removeMiner},
+		"PUT /api/settings":                 {"admin", a.putSettings},
+		"PUT /api/webhook":                  {"admin", a.putWebhook},
+		"POST /api/webhook/test":            {"admin", a.testWebhook},
+		"GET /api/users":                    {"admin", a.listUsers},
+		"PUT /api/users/{name}":             {"admin", a.putUser},
+		"DELETE /api/users/{name}":          {"admin", a.deleteUser},
+	} {
+		mux.HandleFunc(route, a.need(x.role, x.h))
+	}
+	mux.HandleFunc("GET /api/backup", a.backupAuth(backupToken, a.getBackup))
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
 
-	root := http.NewServeMux()
-	root.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
-	root.Handle("/", guard(pass, mux))
-	return root
-}
-
-// guard authenticates every request. Without a password (loopback only) it
-// insists on a loopback Host header, which stops DNS rebinding. Writes need a
-// custom header that another site cannot send without a CORS preflight.
-func guard(pass string, next http.Handler) http.Handler {
-	want := sha256.Sum256([]byte(pass))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if pass != "" {
-			_, p, _ := r.BasicAuth()
-			got := sha256.Sum256([]byte(p))
-			if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
-				w.Header().Set("WWW-Authenticate", `Basic realm="miningcontrol"`)
-				http.Error(w, "sign in", http.StatusUnauthorized)
-				return
-			}
-		} else {
-			h := r.Host
-			if x, _, err := net.SplitHostPort(h); err == nil {
-				h = x
-			}
-			if h != "localhost" && h != "127.0.0.1" && h != "[::1]" && h != "::1" {
-				http.Error(w, "unexpected host", http.StatusForbidden)
-				return
-			}
-		}
+		// A custom header can't be sent cross-site without a CORS preflight.
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get("X-Miningcontrol") != "1" {
-			http.Error(w, "missing X-Miningcontrol header", http.StatusForbidden)
+			fail(w, 403, "missing X-Miningcontrol header")
 			return
 		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
-		next.ServeHTTP(w, r)
+		mux.ServeHTTP(w, r)
 	})
 }
 
@@ -90,21 +81,19 @@ func (a *App) getState(w http.ResponseWriter, r *http.Request) {
 	defer a.mu.Unlock()
 	views := []MinerView{}
 	var ghs, watts, diff, rew float64
+	height := 0
 	for _, c := range a.st.Settings.Miners {
 		m := a.miners[c.ID]
 		v := a.view(m, now)
 		views = append(views, v)
 		if m.seen {
 			diff, rew = m.info.NetDifficulty, reward(m.info)
+			height = max(height, m.info.BlockHeight)
 		}
 		if v.Online {
 			watts += m.info.Power
 			if !m.info.Paused {
-				if len(m.pts) > 0 {
-					ghs += average(m.pts).hash
-				} else {
-					ghs += m.info.HashRate
-				}
+				ghs += v.Useful
 			}
 		}
 	}
@@ -131,7 +120,8 @@ func (a *App) getState(w http.ResponseWriter, r *http.Request) {
 	slices.Reverse(events)
 	reply(w, map[string]any{
 		"now": now, "miners": views, "market": a.market, "settings": a.st.Settings, "days": days,
-		"alerts": orEmpty(alerts), "events": orEmpty(events), "webhook": a.notify != nil,
+		"alerts": orEmpty(alerts), "events": orEmpty(events), "webhook": webhookKind(a.hook()),
+		"halving": halving(now, height, ghs, diff), "limits": map[string]float64{"tempC": tuneTemp, "vrC": tuneVR, "powerPct": tunePowerPct * 100, "fanPct": tuneFan},
 		"econ": economics(now.In(a.loc), ghs, watts, diff, rew, a.market.USD, a.st.Settings.Rates),
 	})
 }
@@ -157,13 +147,14 @@ func (a *App) getHistory(w http.ResponseWriter, r *http.Request) {
 	width := max(int64(60), int64(hours)*10)
 	since := time.Now().Add(-time.Duration(hours) * time.Hour).Unix()
 	type row struct {
-		T     int64     `json:"t"`
-		Hash  float64   `json:"hash"`
-		Power float64   `json:"power"`
-		Temp  float64   `json:"temp"`
-		Temp2 float64   `json:"temp2"`
-		VR    float64   `json:"vr"`
-		Err   []float64 `json:"err"`
+		T      int64     `json:"t"`
+		Hash   float64   `json:"hash"`
+		Useful float64   `json:"useful"`
+		Power  float64   `json:"power"`
+		Temp   float64   `json:"temp"`
+		Temp2  float64   `json:"temp2"`
+		VR     float64   `json:"vr"`
+		Err    []float64 `json:"err"`
 	}
 	rows := []row{}
 	var pts []point
@@ -173,7 +164,7 @@ func (a *App) getHistory(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		p := average(pts)
-		x := row{T: bucket * width, Hash: p.hash, Power: p.power, Temp: p.temp, Temp2: p.temp2, VR: p.vr, Err: []float64{}}
+		x := row{T: bucket * width, Hash: p.hash, Useful: p.useful(), Power: p.power, Temp: p.temp, Temp2: p.temp2, VR: p.vr, Err: []float64{}}
 		for i := range p.chipER {
 			x.Err = append(x.Err, pct(p.chipER[i], p.chipHR[i]))
 		}
@@ -207,6 +198,11 @@ func (a *App) doAction(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "no such miner")
 		return
 	}
+	if m.tuneCancel != nil && act.Action != "identify" {
+		a.mu.Unlock()
+		fail(w, 409, "A settings test is running. Stop it first.")
+		return
+	}
 	in, opt, host := m.info, m.opt, m.cfg.Host
 	a.mu.Unlock()
 	method, path, body, desc, err := act.plan(in, opt)
@@ -214,6 +210,7 @@ func (a *App) doAction(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err.Error())
 		return
 	}
+	desc += " (by " + who(r).Name + ")"
 	var b any
 	if body != nil {
 		b = body
@@ -240,8 +237,10 @@ func (a *App) doAction(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) putSettings(w http.ResponseWriter, r *http.Request) {
 	var s struct {
-		Rates      Rates      `json:"rates"`
-		Thresholds Thresholds `json:"thresholds"`
+		Rates        Rates      `json:"rates"`
+		Thresholds   Thresholds `json:"thresholds"`
+		Guard        Guard      `json:"guard"`
+		DailySummary bool       `json:"dailySummary"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&s); err != nil {
 		fail(w, 400, "bad request body")
@@ -262,8 +261,13 @@ func (a *App) putSettings(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "an alert limit is out of range")
 		return
 	}
+	if s.Guard.TempC < 55 || s.Guard.TempC > 75 {
+		fail(w, 400, "heat protection must start at 55–75 °C")
+		return
+	}
 	a.mu.Lock()
-	a.st.Settings.Rates, a.st.Settings.Thresholds = x, t
+	a.st.Settings.Rates, a.st.Settings.Thresholds, a.st.Settings.Guard, a.st.Settings.DailySummary = x, t, &s.Guard, s.DailySummary
+	a.audit(who(r).Name, "Settings changed")
 	a.mu.Unlock()
 	a.save()
 	reply(w, map[string]string{"ok": "Settings saved"})
@@ -298,6 +302,7 @@ func (a *App) addMiner(w http.ResponseWriter, r *http.Request) {
 	}
 	a.st.Settings.Miners = append(a.st.Settings.Miners, c)
 	a.startMiner(c)
+	a.audit(who(r).Name, c.Name+" added")
 	a.mu.Unlock()
 	a.save()
 	reply(w, map[string]string{"ok": c.Name + " added"})
@@ -312,6 +317,12 @@ func (a *App) removeMiner(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "no such miner")
 		return
 	}
+	if m.tuneCancel != nil {
+		a.mu.Unlock()
+		fail(w, 409, "A settings test is running. Stop it first.")
+		return
+	}
+	a.audit(who(r).Name, m.cfg.Name+" removed")
 	m.cancel()
 	delete(a.miners, id)
 	a.st.Settings.Miners = slices.DeleteFunc(a.st.Settings.Miners, func(c MinerCfg) bool { return c.ID == id })

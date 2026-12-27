@@ -40,17 +40,20 @@ type Thresholds struct {
 }
 
 type Settings struct {
-	Miners     []MinerCfg `json:"miners"`
-	Rates      Rates      `json:"rates"`
-	Thresholds Thresholds `json:"thresholds"`
+	Miners       []MinerCfg `json:"miners"`
+	Rates        Rates      `json:"rates"`
+	Thresholds   Thresholds `json:"thresholds"`
+	Guard        *Guard     `json:"guard"`
+	DailySummary bool       `json:"dailySummary"`
 }
 
 // DayTotals is one local day of one miner's running totals.
 type DayTotals struct {
-	KWh     float64 `json:"kwh"`
-	CostUSD float64 `json:"cost"`
-	Sats    float64 `json:"sats"` // statistical expectation, not a payout
-	Secs    float64 `json:"secs"` // seconds actually measured
+	KWh       float64 `json:"kwh"`
+	CostUSD   float64 `json:"cost"`
+	Sats      float64 `json:"sats"`      // statistical expectation, not a payout
+	Secs      float64 `json:"secs"`      // seconds actually measured
+	UsefulGHs float64 `json:"usefulGhs"` // useful GH/s × seconds; divide by Secs
 }
 
 type Event struct {
@@ -70,16 +73,21 @@ type Alert struct {
 }
 
 type State struct {
-	Settings Settings                         `json:"settings"`
-	Ledger   map[string]map[string]*DayTotals `json:"ledger"` // day → miner ID → totals
-	Events   []Event                          `json:"events"`
-	Alerts   map[string]*Alert                `json:"alerts"`
+	Settings   Settings                         `json:"settings"`
+	Ledger     map[string]map[string]*DayTotals `json:"ledger"` // day → miner ID → totals
+	Events     []Event                          `json:"events"`
+	Alerts     map[string]*Alert                `json:"alerts"`
+	Tunes      map[string]*TuneRun              `json:"tunes"` // latest settings test per miner
+	Users      map[string]*User                 `json:"users,omitempty"`
+	Sessions   map[string]Session               `json:"sessions,omitempty"`
+	Webhook    string                           `json:"webhook,omitempty"`
+	SummaryDay string                           `json:"summaryDay"`
 }
 
 type Store struct{ dir string }
 
 func (s Store) load() (State, []Sample, error) {
-	st := State{Ledger: map[string]map[string]*DayTotals{}, Alerts: map[string]*Alert{}}
+	st := State{Ledger: map[string]map[string]*DayTotals{}, Alerts: map[string]*Alert{}, Tunes: map[string]*TuneRun{}, Users: map[string]*User{}, Sessions: map[string]Session{}}
 	b, err := os.ReadFile(filepath.Join(s.dir, "state.json"))
 	if err == nil {
 		if err = json.Unmarshal(b, &st); err != nil {

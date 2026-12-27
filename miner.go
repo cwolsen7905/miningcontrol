@@ -55,6 +55,7 @@ type Info struct {
 	OverheatMode      int     `json:"overheat_mode"`
 	WifiRSSI          float64 `json:"wifiRSSI"`
 	Version           string  `json:"version"`
+	MaxPower          float64 `json:"maxPower"`
 	Model             string  `json:"ASICModel"`
 	Hostname          string  `json:"hostname"`
 	OnFallback        int     `json:"isUsingFallbackStratum"`

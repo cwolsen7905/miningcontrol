@@ -16,7 +16,7 @@ h1{font-size:20px;margin:0 auto 0 0}h2{font-size:16px;margin:0 0 4px}h3{font-siz
 p{margin:4px 0}.sub{color:var(--ink2);font-size:13px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px;min-width:0}
 .grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr))}
-.grid{margin-bottom:16px}.grid>.card{margin-bottom:0}#plots{grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr))}#econ td{white-space:normal}
+.grid{margin-bottom:16px}.grid>.card{margin-bottom:0}#plots{grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr))}#econ td,#luck td{white-space:normal}.wide{grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr))}
 .kpis{display:grid;gap:1px;background:var(--line);border:1px solid var(--line);border-radius:10px;overflow:hidden;margin-bottom:16px;grid-template-columns:repeat(5,1fr)}
 @media(max-width:900px){.kpis{grid-template-columns:repeat(2,1fr)}.kpis>:last-child{grid-column:1/-1}}
 .kpi{background:var(--card);padding:14px 16px}.kpi b{display:block;font-size:25px;line-height:1.25;font-weight:600}
@@ -41,31 +41,57 @@ th{text-align:left;color:var(--ink2);font-weight:500;font-size:13px}td,th{paddin
 dialog{border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--ink);max-width:440px;padding:20px}dialog::backdrop{background:#0008}
 #toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:var(--btn);color:var(--btnink);padding:10px 16px;border-radius:8px;z-index:9;max-width:90vw}
 summary{cursor:pointer}[hidden]{display:none!important}
+.stack{display:grid;gap:12px}.stack input{width:100%}.stack p{margin:0}.check{display:flex;align-items:center;gap:8px;min-height:38px;color:var(--ink);font-size:15px}.check input{min-height:0;width:18px;height:18px}
+a.btn{display:inline-flex;align-items:center;color:inherit;text-decoration:none;border:1px solid var(--line);border-radius:7px;padding:7px 11px;min-height:38px}#users select,#users button{min-height:32px;padding:3px 8px}
+#tabs{margin-top:0;margin-bottom:16px}input{max-width:100%}
 .addr{overflow-wrap:anywhere;font-size:13px}
 </style>
 </head>
 <body>
+<main id="signin" hidden style="max-width:380px;padding-top:12vh">
+  <form class="card stack" id="login"><h1>Mining Control</h1><p class="sub">Sign in to continue.</p>
+    <label>Name <input name="name" autocomplete="username" autocapitalize="none" required></label>
+    <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+    <button class="main">Sign in</button><p id="loginerr" role="alert"></p></form>
+  <form class="card stack" id="firstpw" hidden><h1>Choose a new password</h1><p class="sub">An admin set your current one. At least 10 characters.</p>
+    <label>Current password <input name="old" type="password" autocomplete="current-password" required></label>
+    <label>New password <input name="new" type="password" autocomplete="new-password" minlength="10" required></label>
+    <button class="main">Save password</button></form>
+</main>
+<div id="app" hidden>
 <header>
   <h1>Mining Control</h1>
   <select id="pick" aria-label="Miner"></select>
   <span id="status" role="status">Loading…</span>
 </header>
 <main>
+  <nav class="row" id="tabs" aria-label="Sections"></nav>
   <div id="alerts"></div>
-  <div class="kpis" id="kpis"></div>
 
+  <div data-tab="overview">
+  <div class="kpis" id="kpis"></div>
+  <section class="card" id="fleetcard" hidden><h2>All miners</h2><div class="scroll"><table id="fleet"></table></div></section>
   <section class="card"><h2>ASIC health</h2><p class="sub" id="chipnote"></p>
     <div class="grid" id="chips"></div>
     <div id="advice"></div>
   </section>
-
   <div class="row" id="ranges" role="group" aria-label="Chart time range"></div>
   <p class="sub" id="nohist" hidden>Charts fill in as readings come in, one point a minute.</p>
   <div class="grid" id="plots"></div>
   <details class="card"><summary>Chart data as a table</summary><div class="scroll"><table id="histtable"></table></div></details>
+  </div>
 
+  <div data-tab="tuning">
+  <section class="card"><h2>Find best settings</h2>
+    <p class="sub" id="ttnote" style="max-width:75ch"></p>
+    <div class="row" data-role="operator"><label>Highest voltage to try <select id="ttmv"></select></label>
+      <label class="check"><input type="checkbox" id="ttloud"> Allow the fan to run flat out</label>
+      <button class="main" id="ttgo">Start test</button><button id="ttstop" hidden>Stop test</button></div>
+    <p id="ttstate" role="status"></p>
+    <div class="scroll"><table id="ttres"></table></div>
+  </section>
   <div class="grid">
-    <section class="card"><h2>Tuning</h2><p class="sub" id="tunenote"></p>
+    <section class="card" data-role="operator"><h2>Manual control</h2><p class="sub" id="tunenote"></p>
       <div class="row"><label>Clock <select id="freq"></select></label><label>Core voltage <select id="mv"></select></label><button class="main" id="tune">Apply tuning</button></div>
       <h3>Fan</h3>
       <div class="row"><label>Mode <select id="fanmode"><option value="auto">Automatic</option><option value="manual">Fixed speed</option></select></label>
@@ -76,22 +102,49 @@ summary{cursor:pointer}[hidden]{display:none!important}
     <section class="card"><h2>Settings compared</h2><p class="sub">Averages for each clock and voltage this miner has run at, last 30 days.</p>
       <div class="scroll"><table id="tried"></table></div></section>
   </div>
-
-  <div class="grid">
-    <section class="card"><h2>Earnings and cost</h2><p class="sub">All miners. Solo mining pays nothing until you find a block, so earnings are a long-run average, not income.</p><div class="scroll"><table id="econ"></table></div></section>
-    <section class="card"><h2>Wallet</h2><div id="wallet"></div><h2 style="margin-top:16px">Daily totals</h2><div class="scroll"><table id="days"></table></div></section>
   </div>
 
-  <section class="card"><h2>Activity</h2><p class="sub" id="hook"></p><div class="scroll"><table class="log" id="events"></table></div></section>
+  <div data-tab="money">
+  <div class="grid wide">
+    <section class="card"><h2>Chance of a block</h2><p class="sub">Every hash is a fresh ticket, so past shares don’t change the odds.</p><div class="scroll"><table id="luck"></table></div></section>
+    <section class="card"><h2>Earnings and cost</h2><p class="sub">All miners. Solo mining pays nothing until you find a block, so earnings are a long-run average, not income.</p><div class="scroll"><table id="econ"></table></div></section>
+    <section class="card"><h2>Wallet</h2><div id="wallet"></div></section>
+    <section class="card"><h2>Daily totals</h2><div class="scroll"><table id="days"></table></div></section>
+  </div>
+  </div>
 
-  <details class="card"><summary>Electric rate and alert limits</summary>
-    <p class="sub">Defaults are PSEG Long Island Rate 194 for December 2026, from a third-party site. Supply prices change monthly, so check them against your bill.</p>
-    <form id="settings"><div class="row" id="fields"></div><button class="main">Save settings</button></form></details>
-  <details class="card"><summary>Miners</summary>
+  <div data-tab="activity"><section class="card"><h2>Activity</h2><div class="scroll"><table class="log" id="events"></table></div></section></div>
+
+  <div data-tab="settings">
+  <div data-role="admin">
+  <section class="card"><h2>Alerts to your phone</h2><p id="hook"></p>
+    <form class="row" id="hookform"><label>Discord, Slack or ntfy webhook address <input name="url" type="password" autocomplete="off" placeholder="https://discord.com/api/webhooks/…" style="width:420px" required></label>
+      <button class="main">Save</button></form>
+    <div class="row"><button id="hooktest">Send test</button><button id="hookoff">Turn off</button></div></section>
+  <section class="card"><h2>Protection, alert limits and electric rate</h2>
+    <form id="settings"><div class="row"><label class="check"><input type="checkbox" id="f-guard"> Slow the miner down by itself when it stays too hot</label>
+      <label class="check"><input type="checkbox" id="f-daily"> Send a daily summary at 8 in the morning</label></div>
+    <div class="row" id="fields"></div>
+    <p class="sub">The rates started as PSEG Long Island Rate 194 for December 2026, from a third-party site. Supply prices change monthly, so check them against your bill.</p>
+    <button class="main">Save settings</button></form></section>
+  <section class="card" id="people"><h2>People</h2><p class="sub">Viewers can only look. Operators can also control miners. Admins can do everything.</p>
+    <div class="scroll"><table id="users"></table></div>
+    <form class="row" id="adduser"><label>Name <input name="name" required pattern="[a-z0-9][a-z0-9._\-]*" maxlength="32" autocapitalize="none" autocomplete="off" title="Lowercase letters, digits, dots and dashes"></label>
+      <label>Role <select name="role"><option>viewer</option><option>operator</option><option>admin</option></select></label>
+      <label>First password <input name="password" type="password" minlength="10" required autocomplete="new-password"></label><button>Add person</button></form>
+    <p class="sub">They choose their own password the first time they sign in.</p></section>
+  <section class="card"><h2>Miners</h2>
     <form class="row" id="add"><label>Name <input name="name" required maxlength="40"></label><label>IP address <input name="host" required placeholder="10.50.6.178"></label><button>Add miner</button></form>
-    <button id="remove">Remove the selected miner</button></details>
+    <div class="row"><button id="remove">Remove the selected miner</button><a class="btn" href="/api/backup" download>Download a backup</a></div></section>
+  </div>
+  <section class="card" id="account"><h2>Your account</h2><p id="whoami"></p>
+    <form class="row" id="pw"><label>Current password <input name="old" type="password" autocomplete="current-password" required></label>
+      <label>New password <input name="new" type="password" autocomplete="new-password" minlength="10" required></label><button>Change password</button></form>
+    <div class="row"><button id="logout">Sign out</button><button id="logoutall">Sign out everywhere</button></div></section>
+  </div>
 </main>
-<dialog id="dlg"><h2 id="dt"></h2><p id="dd"></p><div class="row"><button class="main" id="dy"></button><button id="dn">Cancel</button></div></dialog>
+</div>
+<dialog id="dlg"><h2 id="dt"></h2><p id="dd"></p><div id="dx"></div><div class="row"><button class="main" id="dy"></button><button id="dn">Cancel</button></div></dialog>
 <div id="toast" role="alert" hidden></div>
 <script>
 const $=id=>document.getElementById(id);
@@ -104,14 +157,35 @@ const dur=s=>s>=86400?n(s/86400,1)+' days':s>=3600?n(s/3600,1)+' h':n(s/60)+' mi
 const ths=g=>n(g/1000,2)+' TH/s';
 const clock=t=>new Date(t).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
 const stamp=t=>new Date(t).toLocaleString([],{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});
-let S=null,H=null,sel=null,hours=6,tuned=null,loadedSettings=false,toastTimer;
+let ME=null,tab='overview',S=null,H=null,sel=null,hours=6,tuned=null,loadedSettings=false,toastTimer;
 const miner=()=>S.miners.find(m=>m.id===sel);
 
 function toast(t){$('toast').textContent=t;$('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,6000)}
 async function api(method,path,body){
   const r=await fetch(path,{method,headers:{'X-Miningcontrol':'1','Content-Type':'application/json'},body:body&&JSON.stringify(body)});
-  const j=await r.json().catch(()=>({error:'HTTP '+r.status}));if(!r.ok)throw Error(j.error||'HTTP '+r.status);return j}
-async function send(method,path,body){try{toast((await api(method,path,body)).ok)}catch(e){toast(e.message)}await refresh()}
+  const j=await r.json().catch(()=>({error:'HTTP '+r.status}));if(r.status===401&&path!=='/api/login')signin();if(!r.ok)throw Error(j.error||'HTTP '+r.status);return j}
+async function send(method,path,body){let ok=true;try{toast((await api(method,path,body)).ok)}catch(e){ok=false;toast(e.message)}if(ME)await refresh();return ok}
+const can=role=>['viewer','operator','admin'].indexOf(ME?.role)>=['viewer','operator','admin'].indexOf(role);
+function signin(change){ME=change?ME:null;$('app').hidden=true;$('signin').hidden=false;$('login').hidden=!!change;$('firstpw').hidden=!change}
+async function start(){try{ME=await api('GET','/api/me')}catch(e){signin();return}
+  if(ME.mustChange){signin(true);return}
+  $('signin').hidden=true;$('app').hidden=false;loadedSettings=false;
+  document.querySelectorAll('[data-role]').forEach(e=>e.hidden=!can(e.dataset.role));
+  $('people').hidden=ME.local;$('account').hidden=ME.local;$('whoami').textContent='Signed in as '+ME.name+' ('+ME.role+').';
+  showTab(location.hash.slice(1));await refresh();history()}
+const TABS=[['overview','Overview'],['tuning','Tuning'],['money','Money'],['activity','Activity'],['settings','Settings']];
+function showTab(t){tab=TABS.some(x=>x[0]===t)?t:'overview';document.querySelectorAll('[data-tab]').forEach(e=>e.hidden=e.dataset.tab!==tab);
+  for(const b of $('tabs').children)b.setAttribute('aria-pressed',b.dataset.to===tab);if(tab==='settings'&&can('admin')&&!ME.local)people()}
+async function people(){let us;try{us=await api('GET','/api/users')}catch(e){toast(e.message);return}
+  table($('users'),['Name','Role','Last sign-in',''],[]);
+  $('users').tBodies[0].append(...us.map(u=>{const role=el('select',{'aria-label':'Role for '+u.name},...['viewer','operator','admin'].map(x=>el('option',{textContent:x,selected:x===u.role})));
+    role.onchange=async()=>{await send('PUT','/api/users/'+u.name,{role:role.value});people()};
+    const pw=el('button',{textContent:'Set password',onclick:async()=>{const v=await askPw(u.name);if(v)await send('PUT','/api/users/'+u.name,{role:u.role,password:v});people()}});
+    const rm=el('button',{textContent:'Remove',onclick:async()=>{if(await ask('Remove '+u.name+'?','They are signed out and can no longer get in.','Remove '+u.name)){await send('DELETE','/api/users/'+u.name);people()}}});
+    const mine=u.name===ME.name;
+    return el('tr',{},el('td',{textContent:u.name+(mine?' (you)':'')}),el('td',{},role),el('td',{textContent:u.lastLogin.startsWith('0001')?'never':stamp(u.lastLogin)}),el('td',{},...(mine?[]:[pw,' ',rm])))}))}
+async function askPw(name){const i=el('input',{type:'password',minLength:10,autocomplete:'new-password','aria-label':'New password'});$('dx').replaceChildren(i);
+  const ok=await ask('New password for '+name,'At least 10 characters. They have to change it when they next sign in.','Set password');$('dx').replaceChildren();return ok?i.value:null}
 function ask(title,text,yes){return new Promise(res=>{const d=$('dlg');$('dt').textContent=title;$('dd').textContent=text;$('dy').textContent=yes;
   let ok=false;$('dy').onclick=()=>{ok=true;d.close()};$('dn').onclick=()=>d.close();d.onclose=()=>res(ok);d.showModal()})}
 function table(t,head,rows){t.replaceChildren();if(head)t.append(el('thead',{},el('tr',{},...head.map(h=>el('th',{textContent:h})))));
@@ -125,7 +199,7 @@ function render(){
   $('alerts').replaceChildren(...S.alerts.map(a=>el('div',{className:'card alert '+a.severity},el('span',{textContent:a.severity==='critical'?'⛔':'⚠️'}),
     el('div',{},el('strong',{textContent:(S.miners.find(x=>x.id===a.miner)?.name||'')+': '+a.title}),el('div',{className:'sub',textContent:a.detail+' · since '+stamp(a.since)})))));
   table($('events'),null,S.events.map(x=>[stamp(x.t),{alert:'Alert',resolved:'Resolved',command:'Command',info:'Info'}[x.kind],x.miner,x.text]));
-  $('hook').textContent=S.webhook?'Alerts are also sent to your webhook.':'Alerts only show here for now. Set ALERT_WEBHOOK_URL to get them on your phone.';
+$('hook').textContent=S.webhook?'On. Alerts go to '+S.webhook+'.':'Off. Alerts only show on this page.';$('hooktest').disabled=$('hookoff').disabled=!S.webhook;
   const net=e.revenueDay-e.costDay,has=S.market.usd>0;
   table($('econ'),null,[
     ['Bitcoin price',has?usd(S.market.usd,0)+(S.market.err?' (from '+stamp(S.market.at)+')':''):'unavailable'],
@@ -135,8 +209,17 @@ function render(){
     ['Power at the wall (est.)',n(e.wallW,1)+' W · '+n(e.kwhDay,2)+' kWh / day'],
     ['Electric rate now',n(e.rateNow,1)+'¢ ('+(e.peak?'peak':'off-peak')+') · '+n(e.blended,1)+'¢ all-week average'],
     ['Breaks even at',has&&e.satsDay?n(e.breakEvenCents,1)+'¢/kWh, or BTC at '+usd(e.breakEvenBtc,0):'—'],
-    ['Chance of a block',e.oddsYear?'1 in '+n(e.oddsYear)+' per year':'—'],
-    ['A block would pay you',btc(e.rewardSats)+(has?' · '+usd(e.rewardSats/1e8*S.market.usd,0):'')]]);
+    ]);
+  const h=S.halving,best=Math.max(0,...S.miners.map(x=>x.info.bestDiff)),nd=e.netDifficulty;
+  table($('luck'),null,[
+    ['Useful hashrate',ths(e.hashGHs)+' (errors taken out)'],
+    ['Per year',e.oddsYear?'1 in '+n(e.oddsYear):'—'],
+    ['Before the next halving',h&&h.odds?'1 in '+n(h.odds):'—'],
+    ['Next halving',h?'about '+new Date(h.at).toLocaleDateString([],{month:'long',year:'numeric'})+' · '+n(h.blocks)+' blocks to go':'—'],
+    ['A block would pay you',btc(e.rewardSats)+(has?' · '+usd(e.rewardSats/1e8*S.market.usd,0):'')],
+    ['Best share so far',best?big(best)+(nd?' · a block needs '+big(nd)+', '+n(nd/best)+'× more':''):'—']]);
+  $('fleetcard').hidden=S.miners.length<2;
+  table($('fleet'),['Miner','State','Useful','Power','J/TH','Max °C','Errors by ASIC','Setting'],S.miners.map(x=>[x.name,!x.online?'Offline':x.info.miningPaused?'Paused':'Mining',x.online?ths(x.useful):'—',x.online?n(x.info.power,1)+' W':'—',x.online&&x.useful?n(x.info.power/(x.useful/1000),1):'—',n(Math.max(x.info.temp,x.info.temp2),1),(x.chips||[]).map(c=>c.known?n(c.errPct,1)+'%':'—').join(' · '),n(x.info.frequency)+' MHz / '+x.info.coreVoltage+' mV']));
   const ws=S.market.wallets||[];
   $('wallet').replaceChildren(...(ws.length?ws.map(w=>el('div',{},el('p',{className:'addr',textContent:w.address}),
     w.err?el('p',{textContent:'Balance lookup failed: '+w.err}):el('p',{},el('strong',{textContent:btc(w.sats)}),(has?' · '+usd(w.sats/1e8*S.market.usd):'')+' · '+n(w.txCount)+' transactions'))):[el('p',{className:'sub',textContent:'Waiting for the first balance lookup.'})]),
@@ -146,15 +229,15 @@ function render(){
   if(!m){$('status').textContent='No miner selected';$('kpis').replaceChildren();$('chips').replaceChildren();$('advice').replaceChildren();return}
 
   $('status').replaceChildren(el('i',{className:'dot '+(!m.online?'bad':i.miningPaused?'idle':'')}),
-    !m.seen?(m.lastErr?'Not answering: '+m.lastErr:'Connecting…'):!m.online?'Offline since '+stamp(m.lastOk):(i.miningPaused?'Paused':'Mining')+' · up '+dur(i.uptimeSeconds)+' · '+i.version);
-  for(const b of['tune','fan','pause','restart','identify'])$(b).disabled=!m.online;
+    !m.seen?(m.lastErr?'Not answering: '+m.lastErr:'Connecting…'):!m.online?'Offline since '+stamp(m.lastOk):(i.miningPaused?'Paused':m.tune?.running?'Testing settings':'Mining')+' · up '+dur(i.uptimeSeconds)+' · '+i.version);
+  $('identify').disabled=!m.online;
   if(!m.seen)return;
   const k=(l,v,s)=>el('div',{className:'kpi'},el('span',{className:'sub',textContent:l}),el('b',{textContent:v}),el('span',{className:'sub',textContent:s}));
   $('kpis').replaceChildren(
-    k('Hashrate',ths(i.hashRate),n(i.hashRate/i.expectedHashrate*100)+'% of expected'),
-    k('Power',n(i.power,1)+' W',(i.hashRate?n(i.power/(i.hashRate/1000),1)+' J/TH':'—')+' at the board'),
+    k('Useful hashrate',ths(m.useful),ths(i.hashRate)+' now, before errors'),
+    k('Power',n(i.power,1)+' W',(m.useful?n(i.power/(m.useful/1000),1)+' J per useful TH':'at the board')),
     k('Temperature',n(Math.max(i.temp,i.temp2),1)+' °C','regulator '+n(i.vrTemp)+' °C · fan '+n(i.fanspeed)+'%'),
-    k('Best share',big(i.bestDiff),n(i.sharesAccepted)+' accepted, '+n(i.sharesRejected)+' rejected'),
+    k('Best share',big(i.bestDiff),i.bestDiff?n(i.networkDifficulty/i.bestDiff)+'× short of a block':''),
     k('Average net per day',has?usd(net):'—',usd(e.costDay)+' of electricity'));
 
   const lim=S.settings.thresholds.chipErrPct;
@@ -165,7 +248,7 @@ function render(){
     el('p',{className:'sub',textContent:n(c.hash)+' GH/s · '+n(c.errors)+' errors counted since it started'}),
     el('div',{className:'doms'},...(c.domains||[]).map((d,j)=>el('div',{className:'dom'},el('div',{className:'bar'},el('i',{style:'width:'+Math.min(100,d/top*100)+'%'})),'Core group '+(j+1),el('br'),n(d)+' GH/s'))))));
   $('advice').replaceChildren(...(m.advice?[el('p',{style:'margin-top:14px;max-width:75ch',textContent:m.advice.text}),
-    ...(m.advice.frequency?[el('button',{textContent:'Try '+m.advice.frequency+' MHz',onclick:()=>tune(m.advice.frequency,m.advice.voltage)})]:[])]:[]));
+    el('button',{textContent:'Go to tuning',onclick:()=>location.hash='tuning'})]:[]));
 
   // Refill the controls only when the miner's own settings change, so a refresh never undoes a choice in progress.
   const sig=[sel,i.frequency,i.coreVoltage,i.autofanspeed,i.manualFanSpeed,i.temptarget,m.options.frequencyOptions?.length].join();
@@ -173,15 +256,22 @@ function render(){
     const opts=(list,cur,def,u)=>[...new Set([...(list||[]),cur])].sort((a,b)=>a-b).map(v=>el('option',{value:v,textContent:v+' '+u+(v===def?' (default)':''),selected:v===cur}));
     $('freq').replaceChildren(...opts(o.frequencyOptions,i.frequency,o.defaultFrequency,'MHz'));
     $('mv').replaceChildren(...opts(o.voltageOptions,i.coreVoltage,o.defaultVoltage,'mV'));
+    $('ttmv').replaceChildren(...(o.voltageOptions||[]).filter(v=>v>=o.defaultVoltage).map((v,k)=>el('option',{value:v,textContent:v+' mV'+(v===o.defaultVoltage?' (default)':''),selected:k<2})));
     $('fanmode').value=i.autofanspeed?'auto':'manual';fanField()}
   $('tunenote').textContent='Now at '+n(i.frequency)+' MHz and '+i.coreVoltage+' mV ('+n(i.coreVoltageActual)+' mV measured).';
+  const t=m.tune,run=!!t?.running,L=S.limits,watts=i.maxPower*L.powerPct/100;
+  for(const b of['tune','fan','pause','restart'])$(b).disabled=!m.online||run;
+  $('ttgo').disabled=!m.online||i.miningPaused;$('ttgo').hidden=run;$('ttstop').hidden=!run;$('ttmv').disabled=$('ttloud').disabled=run;
+  $('ttnote').textContent='Tries each clock and voltage from the board’s default up, two minutes each, then keeps the one that does the most useful work. It backs off at '+n(L.tempC)+' °C, a regulator at '+n(L.vrC)+' °C'+(watts?', or '+n(watts)+' W':'')+', and goes back to the current setting if anything goes wrong.';
+  $('ttstate').textContent=run?'Running: '+t.step+' · started '+clock(t.started)+' by '+t.by:t?.outcome?stamp(t.ended)+': '+t.outcome:'No test has run yet.';
+  if(t)table($('ttres'),['Setting','Useful','Errors by ASIC','Power','J/TH','°C','Fan',''],t.results.map(x=>{const s=x.freq+' MHz / '+x.mv+' mV';return x.note?[s,'—','—','—','—','—','—',x.note]:[s,ths(x.useful),x.errPct.map(v=>n(v,1)+'%').join(' · '),n(x.power,1)+' W',n(x.jth,1),n(x.temp,1),n(x.fan)+'%',x.freq===t.bestFreq&&x.mv===t.bestMv?'✓ best':'']}));else $('ttres').replaceChildren();
   $('pause').textContent=i.miningPaused?'Resume mining':'Pause mining';
 }
 function fanField(){const i=miner().info,a=$('fanmode').value==='auto';$('fanlabel').textContent=a?'Target °C':'Speed %';$('fanval').min=a?45:40;$('fanval').max=a?66:100;$('fanval').value=a?i.temptarget:i.manualFanSpeed}
 
 const F=[['rates','winterPeak','Oct–May peak ¢'],['rates','winterOffPeak','Oct–May off-peak ¢'],['rates','summerPeak','Jun–Sep peak ¢'],['rates','summerOffPeak','Jun–Sep off-peak ¢'],['rates','adder','Extra charges ¢'],['rates','peakStart','Peak starts (hour)'],['rates','peakEnd','Peak ends (hour)'],['rates','overheadPct','Power supply loss %'],
-['thresholds','chipErrPct','ASIC errors above %'],['thresholds','tempC','ASIC above °C'],['thresholds','vrTempC','Regulator above °C'],['thresholds','hashPct','Hashrate below %']];
-function fillSettings(){$('fields').replaceChildren(...F.map(([g,k,l])=>el('label',{},l,el('input',{type:'number',step:/Start|End/.test(k)?'1':'any',required:true,id:'f-'+k,value:S.settings[g][k]}))))}
+['thresholds','chipErrPct','Alert: ASIC errors %'],['thresholds','tempC','Alert: ASIC °C'],['thresholds','vrTempC','Alert: regulator °C'],['thresholds','hashPct','Alert: hashrate below %'],['guard','tempC','Protection: slow down at °C']];
+function fillSettings(){$('fields').replaceChildren(...F.map(([g,k,l])=>el('label',{},l,el('input',{type:'number',step:/Start|End/.test(k)?'1':'any',required:true,id:'f-'+g+k,value:S.settings[g][k]}))));$('f-guard').checked=S.settings.guard.enabled;$('f-daily').checked=S.settings.dailySummary}
 
 // ---- charts: one y-axis each, shared crosshair idea, gaps left as gaps ----
 const NS='http://www.w3.org/2000/svg';
@@ -212,20 +302,20 @@ function plot(title,unit,series,opt={}){
   return box}
 function renderHistory(){
   const rows=H?.rows||[];$('nohist').hidden=rows.length>1;
-  table($('tried'),['Setting','Run for','Hashrate','J/TH','Max °C','Errors by ASIC'],(H?.tried||[]).map(t=>[n(t.freq)+' MHz / '+t.mv+' mV',dur(t.minutes*60),ths(t.hash),n(t.jth,1),n(t.temp,1),(t.errPct||[]).map(x=>n(x,1)+'%').join(' · ')||'—']));
+  table($('tried'),['Setting','Run for','Useful','J/TH','Max °C','Errors by ASIC'],(H?.tried||[]).map(t=>[n(t.freq)+' MHz / '+t.mv+' mV',dur(t.minutes*60),ths(t.useful),n(t.jth,1),n(t.temp,1),(t.errPct||[]).map(x=>n(x,1)+'%').join(' · ')||'—']));
   if(rows.length<2){$('plots').replaceChildren();table($('histtable'),null,[]);return}
   if($('plots').matches(':hover'))return; // don't pull a chart out from under the pointer
   const c=['var(--s1)','var(--s2)','var(--s3)'],chips=Math.max(...rows.map(r=>r.err.length));
   $('plots').replaceChildren(
     plot('ASIC errors, %','%',Array.from({length:chips},(_,k)=>({name:'ASIC '+(k+1),color:c[k%3],get:r=>r.err[k]})),{zero:true,limit:S.settings.thresholds.chipErrPct}),
-    plot('Hashrate, TH/s','TH/s',[{name:'Hashrate',color:c[0],get:r=>r.hash/1000}],{zero:true,d:2}),
+    plot('Hashrate, TH/s','TH/s',[{name:'Useful',color:c[0],get:r=>r.useful/1000},{name:'With errors',color:c[1],get:r=>r.hash/1000}],{zero:true,d:2}),
     plot('Temperature, °C','°C',[{name:'Sensor 1',color:c[0],get:r=>r.temp},{name:'Sensor 2',color:c[1],get:r=>r.temp2},{name:'Regulator',color:c[2],get:r=>r.vr}]),
     plot('Board power, W','W',[{name:'Power',color:c[0],get:r=>r.power}],{zero:true}));
   table($('histtable'),['Time','TH/s','Watts','Sensor 1 °C','Sensor 2 °C','Regulator °C','Errors by ASIC'],rows.slice().reverse().slice(0,120).map(r=>[stamp(r.t*1000),n(r.hash/1000,2),n(r.power,1),n(r.temp,1),n(r.temp2,1),n(r.vr,1),r.err.map(x=>n(x,1)+'%').join(' · ')||'—']));
 }
 
-async function refresh(){try{S=await api('GET','/api/state');if(!S.miners.some(m=>m.id===sel))sel=S.miners[0]?.id??null;render()}catch(e){$('status').textContent='Lost contact with Mining Control: '+e.message}}
-async function history(){if(!sel)return;const id=sel;try{const h=await api('GET',`/api/history?miner=${encodeURIComponent(id)}&hours=${hours}`);if(id===sel){H=h;renderHistory()}}catch(e){console.error(e)}}
+async function refresh(){if(!ME)return;try{S=await api('GET','/api/state');if(!S.miners.some(m=>m.id===sel))sel=S.miners[0]?.id??null;render()}catch(e){$('status').textContent='Lost contact with Mining Control: '+e.message}}
+async function history(){if(!sel||!ME)return;const id=sel;try{const h=await api('GET',`/api/history?miner=${encodeURIComponent(id)}&hours=${hours}`);if(id===sel){H=h;renderHistory()}}catch(e){console.error(e)}}
 const act=b=>send('POST',`/api/miners/${encodeURIComponent(sel)}/action`,b);
 async function tune(f,v){const i=miner().info;if(await ask('Change tuning?',`${miner().name} will go from ${i.frequency} MHz / ${i.coreVoltage} mV to ${f} MHz / ${v} mV.`+(v>i.coreVoltage||f>i.frequency?' Going up adds heat and power draw, so watch the temperature.':''),'Apply tuning'))act({action:'tune',frequency:+f,voltage:+v})}
 $('tune').onclick=()=>tune(+$('freq').value,+$('mv').value);
@@ -235,11 +325,23 @@ $('pause').onclick=async()=>{const p=miner().info.miningPaused;if(p||await ask('
 $('restart').onclick=async()=>{if(await ask('Restart the miner?','Mining stops for about a minute while it boots.','Restart miner'))act({action:'restart'})};
 $('identify').onclick=()=>act({action:'identify'});
 $('pick').onchange=()=>{sel=$('pick').value;H=null;renderHistory();render();history()};
-$('settings').onsubmit=ev=>{ev.preventDefault();const b={rates:{},thresholds:{}};for(const[g,k]of F)b[g][k]=+$('f-'+k).value;send('PUT','/api/settings',b)};
+$('settings').onsubmit=ev=>{ev.preventDefault();const b={rates:{},thresholds:{},guard:{enabled:$('f-guard').checked},dailySummary:$('f-daily').checked};for(const[g,k]of F)b[g][k]=+$('f-'+g+k).value;send('PUT','/api/settings',b)};
 $('add').onsubmit=async ev=>{ev.preventDefault();const f=ev.target;await send('POST','/api/miners',{name:f.elements.name.value,host:f.elements.host.value})};
 $('remove').onclick=async()=>{if(miner()&&await ask('Remove '+miner().name+'?','Mining Control stops watching it. The miner itself keeps running and its history is kept.','Remove miner'))send('DELETE','/api/miners/'+encodeURIComponent(sel))};
 $('ranges').append(...[[1,'1 hour'],[6,'6 hours'],[24,'24 hours'],[168,'7 days'],[720,'30 days']].map(([h,l])=>el('button',{textContent:l,'aria-pressed':String(h===hours),onclick:ev=>{hours=h;for(const b of $('ranges').children)b.setAttribute('aria-pressed',b===ev.target);history()}})));
-refresh().then(history);setInterval(refresh,10000);setInterval(history,60000);
+$('ttgo').onclick=async()=>{const v=+$('ttmv').value;if(await ask('Start the settings test?','It changes the clock and voltage on '+miner().name+' for up to about '+(miner().options.voltageOptions.filter(x=>x>=miner().options.defaultVoltage&&x<=v).length*miner().options.frequencyOptions.filter(x=>x>=miner().options.defaultFrequency).length*2+4)+' minutes, then leaves it at the best one. Mining carries on.','Start test'))send('POST',`/api/miners/${encodeURIComponent(sel)}/tune-test`,{maxMv:v,loudFan:$('ttloud').checked})};
+$('ttstop').onclick=()=>send('DELETE',`/api/miners/${encodeURIComponent(sel)}/tune-test`);
+$('hookform').onsubmit=async ev=>{ev.preventDefault();if(await send('PUT','/api/webhook',{url:ev.target.elements.url.value.trim()}))ev.target.reset()};
+$('hooktest').onclick=()=>send('POST','/api/webhook/test');
+$('hookoff').onclick=async()=>{if(await ask('Turn off phone alerts?','Alerts will only show on this page.','Turn off'))send('PUT','/api/webhook',{url:''})};
+$('login').onsubmit=async ev=>{ev.preventDefault();const f=ev.target.elements;$('loginerr').textContent='';try{await api('POST','/api/login',{name:f.name.value,password:f.password.value});ev.target.reset();await start()}catch(e){$('loginerr').textContent=e.message}};
+$('firstpw').onsubmit=async ev=>{ev.preventDefault();const f=ev.target.elements;if(await send('POST','/api/password',{old:f.old.value,new:f.new.value})){ev.target.reset();start()}};
+$('pw').onsubmit=async ev=>{ev.preventDefault();const f=ev.target.elements;if(await send('POST','/api/password',{old:f.old.value,new:f.new.value}))ev.target.reset()};
+$('adduser').onsubmit=async ev=>{ev.preventDefault();const f=ev.target.elements;if(await send('PUT','/api/users/'+encodeURIComponent(f.name.value),{role:f.role.value,password:f.password.value,create:true}))ev.target.reset();people()};
+const out=all=>async()=>{try{await api('POST','/api/logout'+all)}catch{}location.reload()};$('logout').onclick=out('');$('logoutall').onclick=out('?all=1');
+$('tabs').append(...TABS.map(([k,l])=>{const b=el('button',{textContent:l,onclick:()=>{location.hash=k}});b.dataset.to=k;return b}));
+onhashchange=()=>ME&&showTab(location.hash.slice(1));
+start();setInterval(refresh,10000);setInterval(history,60000);
 </script>
 </body>
 </html>

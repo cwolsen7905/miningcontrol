@@ -61,6 +61,10 @@ func run() error {
 	if st.Settings.Thresholds == (Thresholds{}) {
 		st.Settings.Thresholds = Thresholds{ChipErrPct: 5, TempC: 68, VRTempC: 90, HashPct: 85}
 	}
+	if st.Settings.Guard == nil {
+		st.Settings.Guard = &Guard{Enabled: true, TempC: 66}
+		st.Settings.DailySummary = true
+	}
 	if st.Settings.Miners == nil { // first run only; afterwards the UI owns the list
 		for _, p := range strings.Split(env("MINERS", "Bitaxe 801=10.50.6.177"), ",") {
 			name, h, ok := strings.Cut(strings.TrimSpace(p), "=")
@@ -78,20 +82,29 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	app := &App{st: st, samples: samples, miners: map[string]*miner{}, store: store, loc: loc, ctx: ctx}
-	hook := os.Getenv("ALERT_WEBHOOK_URL")
-	if hook != "" {
-		app.notify = func(s string) {
-			if err := sendWebhook(hook, s); err != nil {
-				log.Printf("alert webhook failed: %v", err)
-			}
+	app := &App{st: st, samples: samples, miners: map[string]*miner{}, store: store, loc: loc, ctx: ctx,
+		timing: realTiming, fails: map[string]fails{}, envHook: os.Getenv("ALERT_WEBHOOK_URL")}
+	app.notify = func(s string) {
+		app.mu.Lock()
+		hook := app.hook()
+		app.mu.Unlock()
+		if hook == "" {
+			return
+		}
+		if err := sendWebhook(hook, s); err != nil {
+			log.Printf("alert webhook failed: %v", err)
 		}
 	}
+	if err := app.ensureAdmin(pass, os.Getenv("ADMIN_RESET") == "1"); err != nil {
+		return err
+	}
+	app.save()
 	app.mu.Lock()
 	for _, m := range st.Settings.Miners {
 		app.startMiner(m)
 	}
 	app.mu.Unlock()
+	go app.recoverTunes()
 	go func() { // give the first poll a moment, so the payout address is known
 		select {
 		case <-time.After(3 * time.Second):
@@ -105,21 +118,32 @@ func run() error {
 			case <-ctx.Done():
 				return
 			case <-t.C:
+				if s := app.dailySummary(time.Now()); s != "" {
+					app.notify(s)
+				}
 				app.save()
 			}
 		}
 	}()
 
-	srv := &http.Server{Addr: addr, Handler: app.handler(pass), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Addr: addr, Handler: app.handler(os.Getenv("BACKUP_TOKEN")), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		<-ctx.Done()
 		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		srv.Shutdown(c)
 	}()
-	log.Printf("miningcontrol on http://%s, %d miner(s), webhook alerts: %v", addr, len(st.Settings.Miners), hook != "")
+	log.Printf("miningcontrol on http://%s, %d miner(s)", addr, len(st.Settings.Miners))
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		return err
+	}
+	// A settings test puts the miner back before we go.
+	done := make(chan struct{})
+	go func() { app.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		log.Print("gave up waiting for a miner change to finish")
 	}
 	app.save()
 	return nil

@@ -27,18 +27,21 @@ type point struct {
 }
 
 type miner struct {
-	cfg     MinerCfg
-	info    Info
-	opt     Options
-	seen    bool // info holds a real answer
-	lastOK  time.Time
-	fails   int
-	lastErr string
-	pts     []point // the rolling window; cleared when settings change
-	minute  []point // since the last stored Sample
-	flushed time.Time
-	quiet   time.Time // expected restart: hold "restarted" and "offline" until then
-	cancel  context.CancelFunc
+	cfg        MinerCfg
+	info       Info
+	opt        Options
+	seen       bool // info holds a real answer
+	lastOK     time.Time
+	fails      int
+	lastErr    string
+	pts        []point // the rolling window; cleared when settings change
+	minute     []point // since the last stored Sample
+	flushed    time.Time
+	quiet      time.Time // expected restart: hold "restarted" and "offline" until then
+	cancel     context.CancelFunc
+	tuneCancel context.CancelFunc // set while a settings test runs
+	hotPolls   int
+	guardAt    time.Time
 }
 
 type App struct {
@@ -51,6 +54,10 @@ type App struct {
 	loc     *time.Location
 	notify  func(string)
 	ctx     context.Context
+	wg      sync.WaitGroup // hardware changes in flight
+	timing  TuneTiming
+	fails   map[string]fails
+	envHook string
 }
 
 func (a *App) startMiner(cfg MinerCfg) { // caller holds mu
@@ -119,7 +126,7 @@ func (a *App) record(m *miner, in Info, err error, now time.Time) {
 		// Never average across two configurations.
 		a.flush(m, prev, now)
 		m.pts = nil
-		if in.Frequency != prev.Frequency || in.CoreVoltage != prev.CoreVoltage {
+		if m.tuneCancel == nil && (in.Frequency != prev.Frequency || in.CoreVoltage != prev.CoreVoltage) {
 			a.event(m, "info", fmt.Sprintf("Miner now reports %.0f MHz / %d mV", in.Frequency, in.CoreVoltage), now, false)
 		}
 	} else if had && dt > 0 && dt <= maxGap {
@@ -135,12 +142,13 @@ func (a *App) record(m *miner, in Info, err error, now time.Time) {
 		for len(m.pts) > 0 && now.Sub(m.pts[0].t) > window {
 			m.pts = m.pts[1:]
 		}
-		a.account(m, in, (prev.Power+in.Power)/2, dt, now)
+		a.account(m, in, p.useful(), (prev.Power+in.Power)/2, dt, now)
 	}
 	if now.Sub(m.flushed) >= time.Minute {
 		a.flush(m, in, now)
 	}
 	a.checkAlerts(m, now)
+	a.guardCheck(m, now)
 }
 
 // chipErrors turns two counter readings into error GH/s per chip. ok is false
@@ -160,7 +168,16 @@ func chipErrors(prev, cur []Chip, secs float64) ([]float64, bool) {
 	return out, true
 }
 
-func (a *App) account(m *miner, in Info, boardW float64, dt time.Duration, now time.Time) {
+// useful is hashrate with the error share taken out.
+func (p point) useful() float64 {
+	u := p.hash
+	for _, e := range p.chipER {
+		u -= e
+	}
+	return max(u, 0)
+}
+
+func (a *App) account(m *miner, in Info, useful, boardW float64, dt time.Duration, now time.Time) {
 	local := now.In(a.loc)
 	day := local.Format("2006-01-02")
 	if a.st.Ledger[day] == nil {
@@ -176,7 +193,8 @@ func (a *App) account(m *miner, in Info, boardW float64, dt time.Duration, now t
 	d.KWh += kwh
 	d.CostUSD += kwh * cents / 100
 	d.Secs += dt.Seconds()
-	d.Sats += expectedSats(in.HashRate, in.NetDifficulty, reward(in), dt.Seconds())
+	d.Sats += expectedSats(useful, in.NetDifficulty, reward(in), dt.Seconds())
+	d.UsefulGHs += useful * dt.Seconds()
 }
 
 // reward is what a found block would pay this wallet, after the pool's cut.
@@ -328,9 +346,7 @@ type ChipView struct {
 }
 
 type Advice struct {
-	Text      string `json:"text"`
-	Frequency int    `json:"frequency,omitempty"`
-	Voltage   int    `json:"voltage,omitempty"`
+	Text string `json:"text"`
 }
 
 type MinerView struct {
@@ -345,14 +361,17 @@ type MinerView struct {
 	AvgSecs float64    `json:"avgSecs"`
 	Advice  *Advice    `json:"advice"`
 	Payout  string     `json:"payout"`
+	Useful  float64    `json:"useful"`
+	Tune    *TuneRun   `json:"tune"`
 }
 
 func (a *App) view(m *miner, now time.Time) MinerView {
 	v := MinerView{MinerCfg: m.cfg, Online: m.seen && m.fails < 3, Seen: m.seen, LastOK: m.lastOK, LastErr: m.lastErr,
-		Info: m.info, Options: m.opt, Payout: payoutAddress(m.info.PoolUser)}
+		Info: m.info, Options: m.opt, Payout: payoutAddress(m.info.PoolUser), Useful: m.info.HashRate, Tune: a.st.Tunes[m.cfg.ID]}
 	var avg point
 	if len(m.pts) > 0 {
 		avg = average(m.pts)
+		v.Useful = avg.useful()
 		v.AvgSecs = now.Sub(m.pts[0].t).Seconds() + pollEvery.Seconds()
 	}
 	for i, c := range m.info.Monitor.Asics {
@@ -362,13 +381,13 @@ func (a *App) view(m *miner, now time.Time) MinerView {
 		}
 		v.Chips = append(v.Chips, cv)
 	}
-	if v.Online && !m.info.Paused {
+	if v.Online && !m.info.Paused && m.tuneCancel == nil {
 		v.Advice = advise(v, a.st.Settings.Thresholds.ChipErrPct)
 	}
 	return v
 }
 
-// advise explains a bad chip and offers the next lower clock step.
+// advise explains a bad chip and what to do next.
 func advise(v MinerView, limit float64) *Advice {
 	var bad, good []int
 	for i, c := range v.Chips {
@@ -390,15 +409,8 @@ func advise(v MinerView, limit float64) *Advice {
 	} else {
 		ad.Text = "Every chip is struggling, which points to the clock, voltage, cooling or power supply."
 	}
-	fs := slices.Clone(v.Options.Frequencies)
-	sort.Ints(fs)
-	for _, f := range slices.Backward(fs) {
-		if float64(f) < v.Info.Frequency {
-			ad.Frequency, ad.Voltage = f, v.Info.CoreVoltage
-			ad.Text += fmt.Sprintf(" The board's default is %d MHz and it is set to %.0f. Try %d MHz at the same voltage, wait 10 minutes, and compare.", v.Options.DefaultFrequency, v.Info.Frequency, f)
-			break
-		}
-	}
+	// Low voltage and a fast clock look the same from here, so a test decides.
+	ad.Text += " It may be short of voltage. Run “Find best settings” on the Tuning tab: it tries clock and voltage pairs within safe limits and keeps the most productive one."
 	return ad
 }
 
@@ -409,7 +421,8 @@ type Tried struct {
 	Minutes int       `json:"minutes"`
 	Hash    float64   `json:"hash"`
 	Power   float64   `json:"power"`
-	JTH     float64   `json:"jth"`
+	JTH     float64   `json:"jth"` // per useful TH
+	Useful  float64   `json:"useful"`
 	Temp    float64   `json:"temp"`
 	ErrPct  []float64 `json:"errPct"`
 }
@@ -429,9 +442,9 @@ func tried(samples []Sample, id string) []Tried {
 	out := []Tried{}
 	for k, g := range groups {
 		p := average(g)
-		t := Tried{Freq: k.f, MV: k.mv, Minutes: len(g), Hash: p.hash, Power: p.power, Temp: p.temp}
-		if p.hash > 0 {
-			t.JTH = p.power / (p.hash / 1000)
+		t := Tried{Freq: k.f, MV: k.mv, Minutes: len(g), Hash: p.hash, Useful: p.useful(), Power: p.power, Temp: p.temp}
+		if t.Useful > 0 {
+			t.JTH = p.power / (t.Useful / 1000)
 		}
 		for i := range p.chipER {
 			t.ErrPct = append(t.ErrPct, pct(p.chipER[i], p.chipHR[i]))

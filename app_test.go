@@ -65,24 +65,47 @@ func TestValidHost(t *testing.T) {
 	}
 }
 
-// fakeMiner speaks enough AxeOS to exercise control end to end.
+// fakeMiner speaks enough AxeOS to exercise control end to end. Its second chip
+// needs more voltage than the default, and power rises with clock × voltage².
 type fakeMiner struct {
 	sync.Mutex
 	freq, mv int
+	paused   bool
+	hotAt    int // at or above this clock it reports 70 °C
+	start    time.Time
+	errs     float64
+	last     time.Time
 	calls    []string
 }
 
 func (f *fakeMiner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.Lock()
 	defer f.Unlock()
+	now := time.Now()
+	chip := float64(f.freq) * 2.04
+	rate := 0.2
+	if f.mv >= 1200 {
+		rate = 0.04
+	}
+	if !f.last.IsZero() {
+		f.errs += chip * rate * 1e9 * now.Sub(f.last).Seconds() / hashesPerCount
+	}
+	f.last = now
 	switch {
 	case r.Method == "GET" && r.URL.Path == "/api/system/info":
-		json.NewEncoder(w).Encode(map[string]any{"ASICModel": "BM1370", "frequency": f.freq, "coreVoltage": f.mv, "fanrpm": 3000})
+		temp := 60.0
+		if f.hotAt > 0 && f.freq >= f.hotAt {
+			temp = 70
+		}
+		json.NewEncoder(w).Encode(map[string]any{"ASICModel": "BM1370", "frequency": f.freq, "coreVoltage": f.mv, "fanrpm": 3000, "fanspeed": 80,
+			"temp": temp, "maxPower": 60, "power": 48.9 * float64(f.freq) / 625 * math.Pow(float64(f.mv)/1200, 2), "uptimeSeconds": time.Since(f.start).Seconds(),
+			"miningPaused": f.paused, "hashRate": 2 * chip, "hashrateMonitor": map[string]any{"asics": []Chip{{Total: chip}, {Total: chip, ErrorCount: f.errs}}}})
 	case r.Method == "GET":
-		io.WriteString(w, `{"defaultFrequency":525,"frequencyOptions":[525,600,625],"voltageOptions":[1100,1150]}`)
+		io.WriteString(w, `{"defaultFrequency":525,"defaultVoltage":1150,"frequencyOptions":[525,600,625,690],"voltageOptions":[1100,1150,1200,1250]}`)
 	default:
 		b, _ := io.ReadAll(r.Body)
 		f.calls = append(f.calls, r.Method+" "+r.URL.Path+" "+string(b))
+		f.paused = r.URL.Path == "/api/system/pause"
 		var p struct{ Frequency, CoreVoltage int }
 		if json.Unmarshal(b, &p) == nil && p.Frequency > 0 {
 			f.freq, f.mv = p.Frequency, p.CoreVoltage
@@ -90,53 +113,341 @@ func (f *fakeMiner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (f *fakeMiner) at() combo { f.Lock(); defer f.Unlock(); return combo{f.freq, f.mv} }
+
+func init() { pbkdf2Iter = 1000 }
+
 func newApp(t *testing.T) *App {
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	return &App{st: State{Ledger: map[string]map[string]*DayTotals{}, Alerts: map[string]*Alert{},
-		Settings: Settings{Rates: defaultRates, Thresholds: Thresholds{5, 68, 90, 85}}},
-		miners: map[string]*miner{}, store: Store{t.TempDir()}, loc: time.UTC, ctx: ctx}
+	st, _, err := Store{t.TempDir()}.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Settings = Settings{Rates: defaultRates, Thresholds: Thresholds{5, 68, 90, 85}, Guard: &Guard{true, 66}, DailySummary: true}
+	ms := time.Millisecond
+	a := &App{st: st, miners: map[string]*miner{}, store: Store{t.TempDir()}, loc: time.UTC, ctx: ctx, fails: map[string]fails{},
+		timing: TuneTiming{10 * ms, 60 * ms, 60 * ms, 10 * ms, 10 * ms}}
+	t.Cleanup(func() { cancel(); a.wg.Wait() })
+	return a
+}
+
+func withMiner(t *testing.T, f *fakeMiner) (*App, *miner) {
+	f.start = time.Now()
+	srv := httptest.NewServer(f)
+	a := newApp(t)
+	t.Cleanup(func() { a.wg.Wait(); srv.Close() })
+	c := MinerCfg{ID: "x", Name: "x", Host: strings.TrimPrefix(srv.URL, "http://")}
+	m := &miner{cfg: c, flushed: time.Now()}
+	a.miners["x"] = m
+	a.st.Settings.Miners = []MinerCfg{c}
+	a.poll(a.ctx, m)
+	return a, m
+}
+
+// client is one browser: it keeps its cookie.
+type client struct {
+	h      http.Handler
+	cookie *http.Cookie
+}
+
+func (c *client) do(method, path, body string) (int, string) {
+	r := httptest.NewRequest(method, "https://mc.test"+path, strings.NewReader(body))
+	r.Header.Set("X-Miningcontrol", "1")
+	if c.cookie != nil {
+		r.AddCookie(c.cookie)
+	}
+	w := httptest.NewRecorder()
+	c.h.ServeHTTP(w, r)
+	for _, k := range w.Result().Cookies() {
+		if !k.Secure && k.MaxAge > 0 || !k.HttpOnly && k.MaxAge > 0 {
+			panic("session cookie must be Secure and HttpOnly")
+		}
+		c.cookie = k
+	}
+	return w.Code, w.Body.String()
+}
+
+func signIn(t *testing.T, h http.Handler, name, pw string) *client {
+	t.Helper()
+	c := &client{h: h}
+	if code, b := c.do("POST", "/api/login", `{"name":"`+name+`","password":"`+pw+`"}`); code != 200 {
+		t.Fatalf("sign in as %s: %d %s", name, code, b)
+	}
+	return c
 }
 
 func TestControl(t *testing.T) {
 	f := &fakeMiner{freq: 625, mv: 1150}
-	srv := httptest.NewServer(f)
-	defer srv.Close()
-	a := newApp(t)
-	m := &miner{cfg: MinerCfg{ID: "x", Name: "x", Host: strings.TrimPrefix(srv.URL, "http://")}, flushed: time.Now()}
-	a.miners["x"] = m
-	a.poll(a.ctx, m)
-	h := a.handler("pw")
-	do := func(body, pw, header string) int {
-		r := httptest.NewRequest("POST", "/api/miners/x/action", strings.NewReader(body))
-		r.SetBasicAuth("admin", pw)
-		r.Header.Set("X-Miningcontrol", header)
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
-		return w.Code
+	a, m := withMiner(t, f)
+	if err := a.ensureAdmin("admin-password", false); err != nil {
+		t.Fatal(err)
 	}
+	h := a.handler("")
 	good := `{"action":"tune","frequency":600,"voltage":1150}`
-	for _, c := range []struct {
-		body, pw, hdr string
-		want          int
-	}{
-		{good, "wrong", "1", 401}, {good, "pw", "", 403},
-		{`{"action":"tune","frequency":900,"voltage":1150}`, "pw", "1", 400},
-		{`{"action":"tune","frequency":600,"voltage":1400}`, "pw", "1", 400},
-		{`{"action":"fan","fanSpeed":0}`, "pw", "1", 400}, {`{"action":"OTA"}`, "pw", "1", 400},
-	} {
-		if got := do(c.body, c.pw, c.hdr); got != c.want {
-			t.Errorf("%s: got %d want %d", c.body, got, c.want)
+	if code, _ := (&client{h: h}).do("POST", "/api/miners/x/action", good); code != 401 {
+		t.Errorf("no session: %d", code)
+	}
+	c := signIn(t, h, "admin", "admin-password")
+	r := httptest.NewRequest("POST", "https://mc.test/api/miners/x/action", strings.NewReader(good))
+	r.AddCookie(c.cookie)
+	w := httptest.NewRecorder()
+	if h.ServeHTTP(w, r); w.Code != 403 {
+		t.Errorf("no CSRF header: %d", w.Code)
+	}
+	for _, b := range []string{`{"action":"tune","frequency":900,"voltage":1150}`, `{"action":"tune","frequency":600,"voltage":1400}`, `{"action":"fan","fanSpeed":0}`, `{"action":"OTA"}`} {
+		if code, _ := c.do("POST", "/api/miners/x/action", b); code != 400 {
+			t.Errorf("%s: %d", b, code)
 		}
 	}
 	if len(f.calls) != 0 {
 		t.Fatalf("rejected requests reached the miner: %v", f.calls)
 	}
-	if got := do(good, "pw", "1"); got != 200 || m.info.Frequency != 600 {
-		t.Errorf("tune: code %d, freq %v", got, m.info.Frequency)
+	if code, _ := c.do("POST", "/api/miners/x/action", good); code != 200 || m.info.Frequency != 600 {
+		t.Errorf("tune: code %d, freq %v", code, m.info.Frequency)
 	}
-	if got := do(`{"action":"pause"}`, "pw", "1"); got != 200 || len(f.calls) != 2 || f.calls[1] != "POST /api/system/pause " {
-		t.Errorf("pause: %d %v", got, f.calls)
+	if code, _ := c.do("POST", "/api/miners/x/action", `{"action":"pause"}`); code != 200 || !m.info.Paused {
+		t.Errorf("pause: %d", code)
+	}
+}
+
+func TestUsersAndRoles(t *testing.T) {
+	f := &fakeMiner{freq: 625, mv: 1150}
+	a, _ := withMiner(t, f)
+	a.ensureAdmin("admin-password", false)
+	h := a.handler("backup-token")
+	admin := signIn(t, h, "admin", "admin-password")
+	want := func(c *client, code int, method, path, body string) {
+		t.Helper()
+		if got, b := c.do(method, path, body); got != code {
+			t.Errorf("%s %s %s: got %d want %d: %s", method, path, body, got, code, b)
+		}
+	}
+	want(admin, 400, "PUT", "/api/users/pat", `{"role":"viewer","password":"short","create":true}`)
+	want(admin, 400, "PUT", "/api/users/pat", `{"role":"root","password":"first-password","create":true}`)
+	want(admin, 200, "PUT", "/api/users/pat", `{"role":"viewer","password":"first-password","create":true}`)
+	want(admin, 409, "PUT", "/api/users/pat", `{"role":"viewer","password":"first-password","create":true}`)
+	pat := signIn(t, h, "Pat", "first-password")
+	want(pat, 403, "GET", "/api/state", "") // must choose a password first
+	want(pat, 403, "POST", "/api/password", `{"old":"nope","new":"second-password"}`)
+	want(pat, 200, "POST", "/api/password", `{"old":"first-password","new":"second-password"}`)
+	want(pat, 200, "GET", "/api/state", "")
+	pause := `{"action":"pause"}`
+	want(pat, 403, "POST", "/api/miners/x/action", pause)
+	want(pat, 403, "POST", "/api/miners/x/tune-test", `{"maxMv":1200}`)
+	for _, p := range []string{"/api/users", "/api/backup"} {
+		want(pat, 403, "GET", p, "")
+	}
+	want(pat, 403, "PUT", "/api/users/pat", `{"role":"admin"}`)
+	want(pat, 403, "PUT", "/api/webhook", `{"url":"https://example.com"}`)
+	if len(f.calls) != 0 {
+		t.Fatalf("a viewer reached the miner: %v", f.calls)
+	}
+	want(admin, 200, "PUT", "/api/users/pat", `{"role":"operator"}`)
+	want(pat, 200, "POST", "/api/miners/x/action", pause)
+	want(pat, 403, "PUT", "/api/settings", `{}`)
+	want(admin, 409, "PUT", "/api/users/admin", `{"role":"viewer"}`)
+	want(admin, 409, "DELETE", "/api/users/admin", "")
+	want(admin, 200, "PUT", "/api/users/pat", `{"role":"operator","password":"third-password"}`)
+	want(pat, 401, "GET", "/api/me", "") // a reset signs them out
+	want(admin, 200, "DELETE", "/api/users/pat", "")
+	want(&client{h: h}, 401, "POST", "/api/login", `{"name":"pat","password":"third-password"}`)
+
+	// Secrets stay out of the state, the backup and the files' plain text.
+	want(admin, 200, "PUT", "/api/webhook", `{"url":"https://discord.com/api/webhooks/1/SECRET"}`)
+	want(admin, 400, "PUT", "/api/webhook", `{"url":"http://discord.com/x"}`)
+	_, st := admin.do("GET", "/api/state", "")
+	r := httptest.NewRequest("GET", "https://mc.test/api/backup", nil)
+	r.Header.Set("Authorization", "Bearer backup-token")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 200 || !json.Valid(w.Body.Bytes()) {
+		t.Errorf("backup: %d", w.Code)
+	}
+	for _, s := range []string{st, w.Body.String()} {
+		if strings.Contains(s, "SECRET") || strings.Contains(s, `"hash":"`) || strings.Contains(s, "sessions") {
+			t.Error("a secret leaked")
+		}
+	}
+	r.Header.Set("Authorization", "Bearer ")
+	w = httptest.NewRecorder()
+	if h.ServeHTTP(w, r); w.Code != 401 {
+		t.Errorf("empty token: %d", w.Code)
+	}
+	r = httptest.NewRequest("GET", "https://mc.test/api/state", nil)
+	r.Header.Set("Authorization", "Bearer backup-token")
+	w = httptest.NewRecorder()
+	if h.ServeHTTP(w, r); w.Code != 401 {
+		t.Errorf("the backup token must not open anything else: %d", w.Code)
+	}
+
+	other := signIn(t, h, "admin", "admin-password")
+	want(other, 200, "POST", "/api/logout?all=1", "")
+	want(admin, 401, "GET", "/api/me", "")
+
+	for range maxFails {
+		want(&client{h: h}, 401, "POST", "/api/login", `{"name":"admin","password":"guess-guess"}`)
+	}
+	want(&client{h: h}, 429, "POST", "/api/login", `{"name":"admin","password":"admin-password"}`)
+
+	// The owner's way back in.
+	if err := a.ensureAdmin("another-password", false); err != nil || !a.st.Users["admin"].check("admin-password") {
+		t.Error("an existing admin must survive a restart unchanged")
+	}
+	a.ensureAdmin("another-password", true)
+	if !a.st.Users["admin"].check("another-password") {
+		t.Error("ADMIN_RESET did not reset")
+	}
+}
+
+func runTest(t *testing.T, a *App, body string) *TuneRun {
+	t.Helper()
+	a.ensureAdmin("admin-password", false)
+	c := signIn(t, a.handler(""), "admin", "admin-password")
+	if code, b := c.do("POST", "/api/miners/x/tune-test", body); code != 200 {
+		t.Fatalf("start: %d %s", code, b)
+	}
+	if code, _ := c.do("POST", "/api/miners/x/action", `{"action":"pause"}`); code != 409 {
+		t.Errorf("manual control during a test: %d", code)
+	}
+	a.wg.Wait()
+	return a.st.Tunes["x"]
+}
+
+func TestTuneFindsBest(t *testing.T) {
+	f := &fakeMiner{freq: 625, mv: 1150}
+	a, _ := withMiner(t, f)
+	run := runTest(t, a, `{"maxMv":1250}`)
+	if f.at() != (combo{690, 1200}) || run.BestFreq != 690 || run.BestMV != 1200 || run.Running {
+		t.Fatalf("at %v: %+v", f.at(), run)
+	}
+	if len(run.Results) != 12 {
+		t.Errorf("%d results", len(run.Results))
+	}
+	for _, r := range run.Results {
+		if r.MV == 1250 && r.Freq == 690 && !strings.HasPrefix(r.Note, "skipped") {
+			t.Errorf("690/1250 needs about 60 W and should be skipped: %+v", r)
+		}
+	}
+}
+
+func TestTuneBacksOffWhenHot(t *testing.T) {
+	f := &fakeMiner{freq: 525, mv: 1150, hotAt: 625}
+	a, _ := withMiner(t, f)
+	run := runTest(t, a, `{"maxMv":1200}`)
+	if f.at() != (combo{600, 1200}) {
+		t.Fatalf("at %v: %+v", f.at(), run)
+	}
+	hot := 0
+	for _, r := range run.Results {
+		if strings.HasPrefix(r.Note, "stopped") {
+			hot++
+		}
+	}
+	if hot != 1 {
+		t.Errorf("it should hit the limit once and then skip harder settings: %+v", run.Results)
+	}
+}
+
+func TestTuneCancelAndRecover(t *testing.T) {
+	f := &fakeMiner{freq: 625, mv: 1150}
+	a, _ := withMiner(t, f)
+	a.timing.measure = time.Minute
+	a.ensureAdmin("admin-password", false)
+	c := signIn(t, a.handler(""), "admin", "admin-password")
+	c.do("POST", "/api/miners/x/tune-test", `{"maxMv":1200}`)
+	for f.at() == (combo{625, 1150}) {
+		time.Sleep(time.Millisecond)
+	}
+	c.do("DELETE", "/api/miners/x/tune-test", "")
+	a.wg.Wait()
+	if f.at() != (combo{625, 1150}) || a.st.Tunes["x"].Running {
+		t.Errorf("cancel left it at %v", f.at())
+	}
+	f.Lock()
+	f.freq, f.mv = 690, 1250
+	f.Unlock()
+	a.st.Tunes["x"].Running = true
+	a.recoverTunes()
+	if f.at() != (combo{625, 1150}) || a.st.Tunes["x"].Running {
+		t.Errorf("recovery left it at %v", f.at())
+	}
+}
+
+func TestTuneLeavesForeignChangesAlone(t *testing.T) {
+	f := &fakeMiner{freq: 625, mv: 1150}
+	a, _ := withMiner(t, f)
+	a.timing.measure = time.Minute
+	a.ensureAdmin("admin-password", false)
+	signIn(t, a.handler(""), "admin", "admin-password").do("POST", "/api/miners/x/tune-test", `{"maxMv":1200}`)
+	for f.at() == (combo{625, 1150}) {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond)
+	f.Lock()
+	f.freq, f.mv = 600, 1100
+	f.Unlock()
+	a.wg.Wait()
+	if f.at() != (combo{600, 1100}) || !strings.Contains(a.st.Tunes["x"].Outcome, "someone changed") {
+		t.Errorf("at %v: %s", f.at(), a.st.Tunes["x"].Outcome)
+	}
+}
+
+func TestHeatProtection(t *testing.T) {
+	f := &fakeMiner{freq: 690, mv: 1200, hotAt: 1}
+	a, m := withMiner(t, f)
+	hot := func(at time.Time) {
+		for i := range guardPolls {
+			in := m.info
+			in.Uptime++
+			a.mu.Lock()
+			a.record(m, in, nil, at.Add(time.Duration(i)*pollEvery))
+			a.mu.Unlock()
+		}
+		a.wg.Wait()
+	}
+	t0 := time.Now()
+	hot(t0)
+	if f.at() != (combo{625, 1200}) {
+		t.Fatalf("first step: %v", f.at())
+	}
+	a.poll(a.ctx, m)
+	hot(t0.Add(time.Minute))
+	if f.at() != (combo{625, 1200}) {
+		t.Errorf("it must wait before stepping again: %v", f.at())
+	}
+	m.info.Frequency = 525
+	hot(t0.Add(10 * time.Minute))
+	if !f.paused {
+		t.Error("at the slowest clock it should pause")
+	}
+	a.st.Settings.Guard.Enabled = false
+	n := len(f.calls)
+	hot(t0.Add(20 * time.Minute))
+	if len(f.calls) != n {
+		t.Error("it acted while switched off")
+	}
+}
+
+func TestHalvingAndSummary(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	h := halving(now, 981894, 2430, 126670117964737)
+	if h.Height != 1050000 || h.Blocks != 68106 || h.At.Year() != 2028 || h.At.Month() != time.April {
+		t.Errorf("%+v", h)
+	}
+	near(t, "odds before the halving", h.Odds, 5480, 40)
+
+	a := newApp(t)
+	a.st.Settings.Miners = []MinerCfg{{ID: "x", Name: "Bitaxe"}}
+	a.st.Webhook = "https://discord.com/api/webhooks/1/x"
+	a.st.Ledger["2026-12-26"] = map[string]*DayTotals{"x": {KWh: 1.2, CostUSD: 0.29, Secs: 86400, UsefulGHs: 2500 * 86400}}
+	if s := a.dailySummary(now.Add(-6 * time.Hour)); s != "" {
+		t.Error("too early:", s)
+	}
+	if s := a.dailySummary(now); !strings.Contains(s, "Bitaxe: watched for 24.0 h, 1.20 kWh, $0.29 of electricity, 2.50 TH/s") {
+		t.Error(s)
+	}
+	if s := a.dailySummary(now.Add(time.Hour)); s != "" {
+		t.Error("sent twice:", s)
 	}
 }
 
