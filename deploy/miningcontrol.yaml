@@ -72,7 +72,13 @@ spec:
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
-metadata: {name: miningcontrol, namespace: miningcontrol-dev}
+metadata:
+  name: miningcontrol
+  namespace: miningcontrol-dev
+  annotations:
+    # LAN only. 10.42/16 is needed because LAN traffic through kube-001 reaches
+    # nginx with a cluster address. Internet traffic keeps its real client IP.
+    nginx.ingress.kubernetes.io/whitelist-source-range: 10.50.0.0/16,10.42.0.0/16
 spec:
   # nginx, not haproxy: LAN DNS sends *.dev.ubixsys.com to kube-001:443, which is
   # nginx. HAProxy is the internet entrance, and this app has no business there.
