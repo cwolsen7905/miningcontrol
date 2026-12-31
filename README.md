@@ -3,10 +3,21 @@
 Watches and controls AxeOS (Bitaxe) miners on the LAN: per-chip error rates, history, alerts,
 tuning, electricity cost, solo-mining odds and wallet balance. One Go binary, stdlib only.
 
+## Why it exists
+
+It was built to find out whether one of the two chips in a new Bitaxe 801 was bad. The miner's own page
+gives one error rate for the whole board, which hides which chip is failing. Measuring each chip showed
+that ASIC 2 made nearly all the errors, and that voltage changed that while clock speed did not:
+
+| Setting | ASIC 1 errors | ASIC 2 errors |
+|---|---|---|
+| 1150 mV, 525 to 625 MHz | under 0.1% | about 18% |
+| 1200 mV, 525 to 690 MHz | under 0.1% | about 4% |
+
 ## Run it locally
 
 ```sh
-go build -o miningcontrol . && LISTEN_ADDR=127.0.0.1:8099 ./miningcontrol
+go build ./cmd/miningcontrol && LISTEN_ADDR=127.0.0.1:8099 ./miningcontrol
 ```
 
 Then open http://127.0.0.1:8099. Tests: `go vet ./... && go test -race ./...`
@@ -21,6 +32,18 @@ Then open http://127.0.0.1:8099. Tests: `go vet ./... && go test -race ./...`
 | `ALERT_WEBHOOK_URL` | none | Fallback alert address; normally set on the Settings tab |
 | `DATA_DIR` | `data` | `state.json` (settings, daily totals, events) and `samples.jsonl` (30 days, one row a minute) |
 | `TIMEZONE` | `America/New_York` | For peak hours and daily totals |
+
+## Layout
+
+| Folder | What it holds |
+|---|---|
+| `cmd/miningcontrol` | Starts the program |
+| `internal/app` | The app: monitoring, alerts, tuning, heat protection, accounts, saved files, and the web page in `web/` |
+| `internal/axeos` | Talks to the miner |
+| `internal/economics` | Electricity cost and solo-mining odds |
+| `internal/mempool` | Bitcoin price and wallet balances |
+| `internal/notify` | Sends alert messages |
+| `deploy` | Kubernetes manifests |
 
 ## How the numbers are made
 

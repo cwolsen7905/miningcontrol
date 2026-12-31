@@ -1,4 +1,5 @@
-package main
+// Package axeos talks to the AxeOS HTTP API of a Bitaxe miner.
+package axeos
 
 import (
 	"bytes"
@@ -9,13 +10,11 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"slices"
-	"strings"
 	"time"
 )
 
-// hashesPerCount: one tick of an ASIC counter register is 2^32 hashes.
-const hashesPerCount = 4294967296.0
+// HashesPerCount: one tick of an ASIC counter register is 2^32 hashes.
+const HashesPerCount = 4294967296.0
 
 // Chip is one ASIC as AxeOS reports it.
 type Chip struct {
@@ -76,14 +75,14 @@ type Options struct {
 	Voltages         []int  `json:"voltageOptions"`
 }
 
-// minerHTTP never follows redirects: a miner has no reason to send us elsewhere.
-var minerHTTP = &http.Client{
+// httpClient never follows redirects: a miner has no reason to send us elsewhere.
+var httpClient = &http.Client{
 	Timeout:       8 * time.Second,
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
-// validHost accepts only a literal LAN (or loopback) IP, with an optional port.
-func validHost(h string) error {
+// ValidHost accepts only a literal LAN (or loopback) IP, with an optional port.
+func ValidHost(h string) error {
 	ip := h
 	if host, _, err := net.SplitHostPort(h); err == nil {
 		ip = host
@@ -95,7 +94,8 @@ func validHost(h string) error {
 	return nil
 }
 
-func minerCall(ctx context.Context, host, method, path string, body, out any) error {
+// Call sends one request to a miner and decodes its JSON answer into out.
+func Call(ctx context.Context, host, method, path string, body, out any) error {
 	var r io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -111,7 +111,7 @@ func minerCall(ctx context.Context, host, method, path string, body, out any) er
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := minerHTTP.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -127,46 +127,4 @@ func minerCall(ctx context.Context, host, method, path string, body, out any) er
 		return json.Unmarshal(b, out)
 	}
 	return nil
-}
-
-// Action is a control request from the dashboard.
-type Action struct {
-	Action     string `json:"action"`
-	Frequency  int    `json:"frequency"`
-	Voltage    int    `json:"voltage"`
-	AutoFan    bool   `json:"autoFan"`
-	FanSpeed   int    `json:"fanSpeed"`
-	TempTarget int    `json:"tempTarget"`
-}
-
-// plan validates an action and turns it into one AxeOS request plus a log line.
-// Clock and voltage must be on the board's own list, so a typo can't cook it.
-func (a Action) plan(in Info, opt Options) (method, path string, body map[string]any, desc string, err error) {
-	switch a.Action {
-	case "pause", "resume", "restart", "identify":
-		return "POST", "/api/system/" + a.Action, nil, strings.ToUpper(a.Action[:1]) + a.Action[1:] + " requested", nil
-	case "tune":
-		if !slices.Contains(opt.Frequencies, a.Frequency) {
-			return "", "", nil, "", fmt.Errorf("%d MHz is not on this board's list %v", a.Frequency, opt.Frequencies)
-		}
-		if !slices.Contains(opt.Voltages, a.Voltage) {
-			return "", "", nil, "", fmt.Errorf("%d mV is not on this board's list %v", a.Voltage, opt.Voltages)
-		}
-		return "PATCH", "/api/system", map[string]any{"frequency": a.Frequency, "coreVoltage": a.Voltage},
-			fmt.Sprintf("Tuning changed: %.0f MHz / %d mV → %d MHz / %d mV", in.Frequency, in.CoreVoltage, a.Frequency, a.Voltage), nil
-	case "fan":
-		if a.AutoFan {
-			if a.TempTarget < 45 || a.TempTarget > 66 {
-				return "", "", nil, "", fmt.Errorf("temperature target must be 45–66 °C")
-			}
-			return "PATCH", "/api/system", map[string]any{"autofanspeed": 1, "temptarget": a.TempTarget},
-				fmt.Sprintf("Fan set to automatic, target %d °C", a.TempTarget), nil
-		}
-		if a.FanSpeed < 40 || a.FanSpeed > 100 {
-			return "", "", nil, "", fmt.Errorf("manual fan speed must be 40–100%%")
-		}
-		return "PATCH", "/api/system", map[string]any{"autofanspeed": 0, "manualFanSpeed": a.FanSpeed},
-			fmt.Sprintf("Fan set to a fixed %d%%", a.FanSpeed), nil
-	}
-	return "", "", nil, "", fmt.Errorf("unknown action %q", a.Action)
 }
