@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"context"
@@ -9,6 +9,10 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"miningcontrol/internal/axeos"
+	"miningcontrol/internal/economics"
+	"miningcontrol/internal/mempool"
 )
 
 const (
@@ -28,8 +32,8 @@ type point struct {
 
 type miner struct {
 	cfg        MinerCfg
-	info       Info
-	opt        Options
+	info       axeos.Info
+	opt        axeos.Options
 	seen       bool // info holds a real answer
 	lastOK     time.Time
 	fails      int
@@ -49,7 +53,7 @@ type App struct {
 	st      State
 	samples []Sample
 	miners  map[string]*miner
-	market  Market
+	market  mempool.Market
 	store   Store
 	loc     *time.Location
 	notify  func(string)
@@ -79,14 +83,14 @@ func (a *App) startMiner(cfg MinerCfg) { // caller holds mu
 }
 
 func (a *App) poll(ctx context.Context, m *miner) {
-	var in Info
-	err := minerCall(ctx, m.cfg.Host, "GET", "/api/system/info", nil, &in)
+	var in axeos.Info
+	err := axeos.Call(ctx, m.cfg.Host, "GET", "/api/system/info", nil, &in)
 	a.mu.Lock()
 	needOpt := len(m.opt.Frequencies) == 0
 	a.mu.Unlock()
-	var opt Options
+	var opt axeos.Options
 	if err == nil && needOpt {
-		if e := minerCall(ctx, m.cfg.Host, "GET", "/api/system/asic", nil, &opt); e != nil {
+		if e := axeos.Call(ctx, m.cfg.Host, "GET", "/api/system/asic", nil, &opt); e != nil {
 			log.Printf("%s: reading ASIC options: %v", m.cfg.Name, e)
 		}
 	}
@@ -102,7 +106,7 @@ func (a *App) poll(ctx context.Context, m *miner) {
 }
 
 // record folds one poll result into state. Caller holds mu.
-func (a *App) record(m *miner, in Info, err error, now time.Time) {
+func (a *App) record(m *miner, in axeos.Info, err error, now time.Time) {
 	if err != nil {
 		m.fails++
 		m.lastErr = err.Error()
@@ -153,7 +157,7 @@ func (a *App) record(m *miner, in Info, err error, now time.Time) {
 
 // chipErrors turns two counter readings into error GH/s per chip. ok is false
 // when a counter went backwards (chip reset).
-func chipErrors(prev, cur []Chip, secs float64) ([]float64, bool) {
+func chipErrors(prev, cur []axeos.Chip, secs float64) ([]float64, bool) {
 	if len(cur) == 0 || len(prev) != len(cur) || secs <= 0 {
 		return nil, false
 	}
@@ -163,7 +167,7 @@ func chipErrors(prev, cur []Chip, secs float64) ([]float64, bool) {
 		if d < 0 {
 			return nil, false
 		}
-		out[i] = d * hashesPerCount / secs / 1e9
+		out[i] = d * axeos.HashesPerCount / secs / 1e9
 	}
 	return out, true
 }
@@ -177,7 +181,7 @@ func (p point) useful() float64 {
 	return max(u, 0)
 }
 
-func (a *App) account(m *miner, in Info, useful, boardW float64, dt time.Duration, now time.Time) {
+func (a *App) account(m *miner, in axeos.Info, useful, boardW float64, dt time.Duration, now time.Time) {
 	local := now.In(a.loc)
 	day := local.Format("2006-01-02")
 	if a.st.Ledger[day] == nil {
@@ -188,24 +192,24 @@ func (a *App) account(m *miner, in Info, useful, boardW float64, dt time.Duratio
 		d = &DayTotals{}
 		a.st.Ledger[day][m.cfg.ID] = d
 	}
-	kwh := a.st.Settings.Rates.wall(boardW) * dt.Hours() / 1000
-	cents, _ := a.st.Settings.Rates.at(local)
+	kwh := a.st.Settings.Rates.Wall(boardW) * dt.Hours() / 1000
+	cents, _ := a.st.Settings.Rates.At(local)
 	d.KWh += kwh
 	d.CostUSD += kwh * cents / 100
 	d.Secs += dt.Seconds()
-	d.Sats += expectedSats(useful, in.NetDifficulty, reward(in), dt.Seconds())
+	d.Sats += economics.ExpectedSats(useful, in.NetDifficulty, reward(in), dt.Seconds())
 	d.UsefulGHs += useful * dt.Seconds()
 }
 
 // reward is what a found block would pay this wallet, after the pool's cut.
-func reward(in Info) float64 {
+func reward(in axeos.Info) float64 {
 	if in.CoinbaseUserSats > 0 {
 		return in.CoinbaseUserSats
 	}
 	return 3.125e8
 }
 
-func (a *App) flush(m *miner, in Info, now time.Time) {
+func (a *App) flush(m *miner, in axeos.Info, now time.Time) {
 	pts := m.minute
 	m.minute, m.flushed = nil, now
 	if len(pts) == 0 || in.Paused {
@@ -351,23 +355,23 @@ type Advice struct {
 
 type MinerView struct {
 	MinerCfg
-	Online  bool       `json:"online"`
-	Seen    bool       `json:"seen"`
-	LastOK  time.Time  `json:"lastOk"`
-	LastErr string     `json:"lastErr"`
-	Info    Info       `json:"info"`
-	Options Options    `json:"options"`
-	Chips   []ChipView `json:"chips"`
-	AvgSecs float64    `json:"avgSecs"`
-	Advice  *Advice    `json:"advice"`
-	Payout  string     `json:"payout"`
-	Useful  float64    `json:"useful"`
-	Tune    *TuneRun   `json:"tune"`
+	Online  bool          `json:"online"`
+	Seen    bool          `json:"seen"`
+	LastOK  time.Time     `json:"lastOk"`
+	LastErr string        `json:"lastErr"`
+	Info    axeos.Info    `json:"info"`
+	Options axeos.Options `json:"options"`
+	Chips   []ChipView    `json:"chips"`
+	AvgSecs float64       `json:"avgSecs"`
+	Advice  *Advice       `json:"advice"`
+	Payout  string        `json:"payout"`
+	Useful  float64       `json:"useful"`
+	Tune    *TuneRun      `json:"tune"`
 }
 
 func (a *App) view(m *miner, now time.Time) MinerView {
 	v := MinerView{MinerCfg: m.cfg, Online: m.seen && m.fails < 3, Seen: m.seen, LastOK: m.lastOK, LastErr: m.lastErr,
-		Info: m.info, Options: m.opt, Payout: payoutAddress(m.info.PoolUser), Useful: m.info.HashRate, Tune: a.st.Tunes[m.cfg.ID]}
+		Info: m.info, Options: m.opt, Payout: mempool.PayoutAddress(m.info.PoolUser), Useful: m.info.HashRate, Tune: a.st.Tunes[m.cfg.ID]}
 	var avg point
 	if len(m.pts) > 0 {
 		avg = average(m.pts)
@@ -462,7 +466,7 @@ func (a *App) marketLoop() {
 	defer t.Stop()
 	var walletsAt time.Time
 	for {
-		usd, err := fetchPrice(a.ctx)
+		usd, err := mempool.FetchPrice(a.ctx)
 		a.mu.Lock()
 		if err != nil {
 			a.market.Err = err.Error() // keep the last price; At shows its age
@@ -471,15 +475,15 @@ func (a *App) marketLoop() {
 		}
 		var addrs []string
 		for _, m := range a.miners {
-			if p := payoutAddress(m.info.PoolUser); p != "" && !slices.Contains(addrs, p) {
+			if p := mempool.PayoutAddress(m.info.PoolUser); p != "" && !slices.Contains(addrs, p) {
 				addrs = append(addrs, p)
 			}
 		}
 		a.mu.Unlock()
 		if len(addrs) > 0 && time.Since(walletsAt) > 14*time.Minute {
-			var ws []Wallet
+			var ws []mempool.Wallet
 			for _, x := range addrs {
-				ws = append(ws, fetchWallet(a.ctx, x))
+				ws = append(ws, mempool.FetchWallet(a.ctx, x))
 			}
 			a.mu.Lock()
 			a.market.Wallets = ws

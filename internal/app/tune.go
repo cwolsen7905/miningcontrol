@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"context"
@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"slices"
 	"time"
+
+	"miningcontrol/internal/axeos"
 )
 
 // Limits for the settings test. They are tighter than the alert limits, since
@@ -110,7 +112,7 @@ func (a *App) stopTune(w http.ResponseWriter, r *http.Request) {
 }
 
 func applyTuning(ctx context.Context, host string, c combo) error {
-	return minerCall(ctx, host, "PATCH", "/api/system", map[string]any{"frequency": c.f, "coreVoltage": c.mv}, nil)
+	return axeos.Call(ctx, host, "PATCH", "/api/system", map[string]any{"frequency": c.f, "coreVoltage": c.mv}, nil)
 }
 
 // restore puts a setting back even when the test's own context is over.
@@ -129,7 +131,7 @@ func restore(host string, c combo) error {
 }
 
 type reading struct {
-	in Info
+	in axeos.Info
 	t  time.Time
 }
 
@@ -139,8 +141,8 @@ func (a *App) hold(ctx context.Context, host string, c combo, d time.Duration) (
 	var out []reading
 	misses := 0
 	for end := time.Now().Add(d); ; {
-		var in Info
-		if err := minerCall(ctx, host, "GET", "/api/system/info", nil, &in); err != nil {
+		var in axeos.Info
+		if err := axeos.Call(ctx, host, "GET", "/api/system/info", nil, &in); err != nil {
 			if misses++; ctx.Err() != nil || misses >= 3 {
 				return nil, fmt.Errorf("lost contact with the miner: %w", err)
 			}
@@ -207,7 +209,7 @@ func summarize(c combo, rs []reading) (TuneResult, error) {
 
 // pickBest takes the most useful hashrate, but asks each voltage step above the
 // board's default to earn 1%, since voltage costs power and wear.
-func pickBest(rs []TuneResult, opt Options, loudFan bool) (combo, bool) {
+func pickBest(rs []TuneResult, opt axeos.Options, loudFan bool) (combo, bool) {
 	best, score := combo{}, 0.0
 	for _, r := range rs {
 		if r.Note != "" || r.Fan >= tuneFan && !loudFan {

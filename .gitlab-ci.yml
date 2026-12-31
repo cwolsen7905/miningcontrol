@@ -7,7 +7,7 @@ test:
   stage: test
   tags: [shell]
   script:
-    - docker run --rm -v "$PWD":/src -w /src golang:1.26 sh -c 'go vet ./... && go test -race -count=1 ./...'
+    - docker run --rm -v "$PWD":/src -w /src golang:1.26 sh -c 'test -z "$(gofmt -l cmd internal)" && go vet ./... && go test -race -count=1 ./...'
 build:
   stage: build
   tags: [shell]

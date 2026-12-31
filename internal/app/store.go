@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"bufio"
@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"miningcontrol/internal/economics"
 )
 
 const keepSamples = 30 * 24 * time.Hour
@@ -40,11 +42,11 @@ type Thresholds struct {
 }
 
 type Settings struct {
-	Miners       []MinerCfg `json:"miners"`
-	Rates        Rates      `json:"rates"`
-	Thresholds   Thresholds `json:"thresholds"`
-	Guard        *Guard     `json:"guard"`
-	DailySummary bool       `json:"dailySummary"`
+	Miners       []MinerCfg      `json:"miners"`
+	Rates        economics.Rates `json:"rates"`
+	Thresholds   Thresholds      `json:"thresholds"`
+	Guard        *Guard          `json:"guard"`
+	DailySummary bool            `json:"dailySummary"`
 }
 
 // DayTotals is one local day of one miner's running totals.

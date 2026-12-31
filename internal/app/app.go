@@ -1,23 +1,24 @@
-// miningcontrol watches and controls AxeOS (Bitaxe) miners on the LAN.
-package main
+// Package app is Mining Control itself: monitoring, alerts, tuning and the web page.
+package app
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 	"time"
 	_ "time/tzdata"
+
+	"miningcontrol/internal/axeos"
+	"miningcontrol/internal/economics"
+	"miningcontrol/internal/notify"
 )
 
 func env(k, def string) string {
@@ -27,13 +28,8 @@ func env(k, def string) string {
 	return def
 }
 
-func main() {
-	if err := run(); err != nil {
-		log.Fatal(err)
-	}
-}
-
-func run() error {
+// Run starts the app from environment variables and returns when it is told to stop.
+func Run() error {
 	addr := env("LISTEN_ADDR", "127.0.0.1:8080")
 	pass := os.Getenv("ADMIN_PASSWORD")
 	host, _, err := net.SplitHostPort(addr)
@@ -55,8 +51,8 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("loading %s: %w", store.dir, err)
 	}
-	if st.Settings.Rates == (Rates{}) {
-		st.Settings.Rates = defaultRates
+	if st.Settings.Rates == (economics.Rates{}) {
+		st.Settings.Rates = economics.DefaultRates
 	}
 	if st.Settings.Thresholds == (Thresholds{}) {
 		st.Settings.Thresholds = Thresholds{ChipErrPct: 5, TempC: 68, VRTempC: 90, HashPct: 85}
@@ -68,7 +64,7 @@ func run() error {
 	if st.Settings.Miners == nil { // first run only; afterwards the UI owns the list
 		for _, p := range strings.Split(env("MINERS", "Bitaxe 801=10.50.6.177"), ",") {
 			name, h, ok := strings.Cut(strings.TrimSpace(p), "=")
-			if !ok || validHost(h) != nil {
+			if !ok || axeos.ValidHost(h) != nil {
 				return fmt.Errorf("bad MINERS entry %q, want name=private-ip", p)
 			}
 			st.Settings.Miners = append(st.Settings.Miners, MinerCfg{ID: minerID(h), Name: name, Host: h})
@@ -91,7 +87,7 @@ func run() error {
 		if hook == "" {
 			return
 		}
-		if err := sendWebhook(hook, s); err != nil {
+		if err := notify.Send(hook, s); err != nil {
 			log.Printf("alert webhook failed: %v", err)
 		}
 	}
@@ -151,35 +147,4 @@ func run() error {
 
 func minerID(host string) string {
 	return strings.NewReplacer(".", "-", ":", "-", "[", "", "]", "").Replace(host)
-}
-
-// sendWebhook posts Discord or Slack JSON when the URL is theirs, else plain
-// text, which is what ntfy expects.
-func sendWebhook(hook, text string) error {
-	u, err := url.Parse(hook)
-	if err != nil {
-		return errors.New("ALERT_WEBHOOK_URL is not a URL")
-	}
-	body, ct := []byte(text), "text/plain; charset=utf-8"
-	switch h := u.Hostname(); {
-	case h == "discord.com" || h == "discordapp.com":
-		body, _ = json.Marshal(map[string]string{"content": text})
-		ct = "application/json"
-	case h == "hooks.slack.com":
-		body, _ = json.Marshal(map[string]string{"text": text})
-		ct = "application/json"
-	}
-	resp, err := marketHTTP.Post(hook, ct, bytes.NewReader(body))
-	if err != nil {
-		var ue *url.Error
-		if errors.As(err, &ue) { // the URL is a secret; keep it out of the log
-			return ue.Err
-		}
-		return err
-	}
-	resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	return nil
 }

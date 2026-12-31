@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"embed"
@@ -10,6 +10,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"miningcontrol/internal/axeos"
+	"miningcontrol/internal/economics"
+	"miningcontrol/internal/notify"
 )
 
 //go:embed web/index.html
@@ -120,9 +124,9 @@ func (a *App) getState(w http.ResponseWriter, r *http.Request) {
 	slices.Reverse(events)
 	reply(w, map[string]any{
 		"now": now, "miners": views, "market": a.market, "settings": a.st.Settings, "days": days,
-		"alerts": orEmpty(alerts), "events": orEmpty(events), "webhook": webhookKind(a.hook()),
-		"halving": halving(now, height, ghs, diff), "limits": map[string]float64{"tempC": tuneTemp, "vrC": tuneVR, "powerPct": tunePowerPct * 100, "fanPct": tuneFan},
-		"econ": economics(now.In(a.loc), ghs, watts, diff, rew, a.market.USD, a.st.Settings.Rates),
+		"alerts": orEmpty(alerts), "events": orEmpty(events), "webhook": notify.Kind(a.hook()),
+		"halving": economics.NextHalving(now, height, ghs, diff), "limits": map[string]float64{"tempC": tuneTemp, "vrC": tuneVR, "powerPct": tunePowerPct * 100, "fanPct": tuneFan},
+		"econ": economics.Compute(now.In(a.loc), ghs, watts, diff, rew, a.market.USD, a.st.Settings.Rates),
 	})
 }
 
@@ -215,7 +219,7 @@ func (a *App) doAction(w http.ResponseWriter, r *http.Request) {
 	if body != nil {
 		b = body
 	}
-	err = minerCall(r.Context(), host, method, path, b, nil)
+	err = axeos.Call(r.Context(), host, method, path, b, nil)
 	a.mu.Lock()
 	if err == nil {
 		a.event(m, "command", desc, time.Now(), false)
@@ -237,10 +241,10 @@ func (a *App) doAction(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) putSettings(w http.ResponseWriter, r *http.Request) {
 	var s struct {
-		Rates        Rates      `json:"rates"`
-		Thresholds   Thresholds `json:"thresholds"`
-		Guard        Guard      `json:"guard"`
-		DailySummary bool       `json:"dailySummary"`
+		Rates        economics.Rates `json:"rates"`
+		Thresholds   Thresholds      `json:"thresholds"`
+		Guard        Guard           `json:"guard"`
+		DailySummary bool            `json:"dailySummary"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&s); err != nil {
 		fail(w, 400, "bad request body")
@@ -280,7 +284,7 @@ func (a *App) addMiner(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.Name, c.Host = strings.TrimSpace(c.Name), strings.TrimSpace(c.Host)
-	if err := validHost(c.Host); err != nil {
+	if err := axeos.ValidHost(c.Host); err != nil {
 		fail(w, 400, err.Error())
 		return
 	}
@@ -289,8 +293,8 @@ func (a *App) addMiner(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.ID = minerID(c.Host)
-	var in Info
-	if err := minerCall(r.Context(), c.Host, "GET", "/api/system/info", nil, &in); err != nil || in.Model == "" {
+	var in axeos.Info
+	if err := axeos.Call(r.Context(), c.Host, "GET", "/api/system/info", nil, &in); err != nil || in.Model == "" {
 		fail(w, 502, "No AxeOS miner answered at "+c.Host)
 		return
 	}
